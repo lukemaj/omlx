@@ -449,6 +449,14 @@ def _collect_mx_arrays(value, out: list[mx.array]) -> None:
             _collect_mx_arrays(item, out)
 
 
+def _cache_eval_state(cache):
+    # Evaluating a batch should not assemble its rows for serialization.
+    eval_state = getattr(type(cache), "_batch_eval_state", None)
+    if eval_state is not None:
+        return eval_state(cache)
+    return getattr(cache, "state", None)
+
+
 def _eval_generation_batch_cache(batch_generator) -> int:
     generation_batch = getattr(batch_generator, "_generation_batch", None)
     prompt_cache = getattr(generation_batch, "prompt_cache", None)
@@ -456,7 +464,7 @@ def _eval_generation_batch_cache(batch_generator) -> int:
         return 0
     arrays: list[mx.array] = []
     for cache in prompt_cache:
-        state = getattr(cache, "state", None)
+        state = _cache_eval_state(cache)
         if state is not None:
             _collect_mx_arrays(state, arrays)
     if arrays:
@@ -1203,12 +1211,16 @@ def _patched_merge_caches(caches):
 def _eval_cache_layer(layer: Any) -> None:
     """Materialize a merged or joined layer and flush the pool of its donors."""
     try:
-        state = layer.state
+        state = _cache_eval_state(layer)
     except (AttributeError, NotImplementedError):
         state = None
     if state is not None:
         mx.eval(state)
-    BlockAwarePrefixCache._flush_restore_pool_if_over(_RESTORE_POOL_FLUSH_BYTES)
+    limit = _RESTORE_POOL_FLUSH_BYTES
+    if getattr(layer, "_omlx_row_local_kv", False) is True:
+        # Only index buffers are replaced. The much larger K/V rows stay live.
+        limit = min(limit, layer.index_keys.nbytes)
+    BlockAwarePrefixCache._flush_restore_pool_if_over(limit)
 
 
 def _patched_extend_cache(cache_a, cache_b):
@@ -1564,6 +1576,10 @@ def _detach(value, copies: list, seen: set, depth: int):
         return value
     seen.add(id(value))
     for key, item in list(attrs.items()):
+        # Row-local K/V already outlive the batch without retaining its peers.
+        if key in ("keys", "values") and attrs.get("_omlx_row_local_kv") is True:
+            copies.append(item)
+            continue
         if isinstance(item, (mx.array, list, tuple)) or hasattr(item, "__dict__"):
             attrs[key] = _detach(item, copies, seen, depth + 1)
     return value
@@ -1571,7 +1587,12 @@ def _detach(value, copies: list, seen: set, depth: int):
 
 def _detach_finished_row(caches: list[Any]) -> list[Any]:
     copies: list[mx.array] = []
-    out = [_detach(cache, copies, set(), 0) for cache in caches]
+    out = []
+    for cache in caches:
+        out.append(_detach(cache, copies, set(), 0))
+        if getattr(cache, "_omlx_row_local_kv", False) is True:
+            # The extracted index slices still pin both rows until evaluated.
+            _eval_cache_layer(cache)
     mx.eval(copies)
     return out
 
@@ -4931,9 +4952,7 @@ class Scheduler:
             _trace_chunk_start = time.perf_counter()
             _trace_processed_before = processed_tokens
             # No-op until a chunk has shaped the caches, then sizes them once.
-            Scheduler._reserve_prefill_capacity(
-                self, prompt_cache, reserve_tokens, request.request_id
-            )
+            Scheduler._reserve_prefill_capacity(self, prompt_cache, reserve_tokens, request)
             remaining = input_arr.shape[1]
             prefill_step_size = self._prefill_step_size_for_progress(
                 processed_tokens, remaining
@@ -6118,7 +6137,7 @@ class Scheduler:
         return bool(others_decoding()) if callable(others_decoding) else False
 
     def _reserve_prefill_capacity(
-        self, cache_list: Any, tokens: int, request_id: str | None = None
+        self, cache_list: Any, tokens: int, request: Request | None = None
     ) -> int:
         """Size growing caches for the whole prompt in one allocation.
 
@@ -6127,8 +6146,8 @@ class Scheduler:
         shapes are known once a chunk has run, so the first call after that
         grows each cache once and later chunks write in place. Caches with a
         ``reserve_prefill_capacity`` hook (DeepSeek V4 PoolingCache, the
-        affine4/affine8 and Qwen4-Exp QSA caches) are sized the same way, with
-        the same decode headroom.
+        affine4/affine8 and Qwen4-Exp QSA caches) can bound the decode
+        headroom by the remaining reply length.
 
         Skipped unless the grown caches fit under the prefill peak target.
         While other requests are in flight, one admission charge chunk must
@@ -6146,9 +6165,14 @@ class Scheduler:
                 capacity, added = _kv_capacity_plan(c, tokens, headroom=headroom)
                 hook = getattr(c, "prefill_capacity_bytes", None)
                 if not added and callable(hook):
-                    capacity = int(tokens) + (
+                    extra = (
                         _kv_decode_headroom(tokens, _MLXKVCache.step) if headroom else 0
                     )
+                    bound = getattr(c, "prefill_decode_headroom", None)
+                    if headroom and callable(bound):
+                        remaining = _insert_max_tokens(request) if request else None
+                        extra = bound(extra, remaining)
+                    capacity = int(tokens) + extra
                     added = int(hook(capacity))
                 if added > 0:
                     plans.append((c, capacity))
@@ -6175,6 +6199,7 @@ class Scheduler:
             chunk = self._admission_transient_bound(
                 Scheduler._admission_charge_tokens(self, int(tokens)), int(tokens)
             )
+            request_id = request.request_id if request else None
             floor = chunk if Scheduler._prefill_shares_memory(self, request_id) else 0
             if current + total + chunk > target:
                 exact_plans, exact_total = plan(False)
@@ -7691,7 +7716,7 @@ class Scheduler:
             self,
             state.cache,
             _cache_base_sizes(state.cache) + remaining + len(state.last_token),
-            state.request.request_id,
+            state.request,
         )
         if state.helper is not None:
             plan = Scheduler._plan_helper_chunk(self, state, started, guarded)
