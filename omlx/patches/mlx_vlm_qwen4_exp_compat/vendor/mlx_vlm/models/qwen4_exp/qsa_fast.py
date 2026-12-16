@@ -1981,6 +1981,7 @@ def contiguous_causal_gathered_qsa(
     apply_index_rope: IndexRoPE,
     pooled_index_keys: mx.array | None = None,
     query_chunk: int | None = None,
+    packed_tq_cache=None,
 ) -> mx.array:
     """Run exact QSA over gathered K/V for one contiguous causal prompt.
 
@@ -1997,15 +1998,18 @@ def contiguous_causal_gathered_qsa(
     batch, actual_query_heads, query_tokens, actual_head_dim = queries.shape
     if actual_query_heads != num_query_heads or actual_head_dim != head_dim:
         raise ValueError("QSA queries do not match the configured geometry")
-    if keys.ndim != 4 or values.shape != keys.shape:
-        raise ValueError("QSA keys and values must be matching rank-four arrays")
-    if keys.shape[0] != batch or keys.shape[1:] != (
-        num_key_value_heads,
-        keys.shape[2],
-        head_dim,
-    ):
-        raise ValueError("QSA K/V do not match the configured geometry")
-    key_tokens = keys.shape[2]
+    if packed_tq_cache is not None:
+        key_tokens = int(packed_tq_cache.offset)
+    else:
+        if keys.ndim != 4 or values.shape != keys.shape:
+            raise ValueError("QSA keys and values must be matching rank-four arrays")
+        if keys.shape[0] != batch or keys.shape[1:] != (
+            num_key_value_heads,
+            keys.shape[2],
+            head_dim,
+        ):
+            raise ValueError("QSA K/V do not match the configured geometry")
+        key_tokens = keys.shape[2]
     if query_tokens > key_tokens:
         raise ValueError("QSA query length cannot exceed cached key length")
     if index_queries.ndim != 4 or index_queries.shape[:2] != (
@@ -2034,7 +2038,8 @@ def contiguous_causal_gathered_qsa(
         # to 128 MiB through 64K keys, then preserve the 1,024-row long-context
         # tile (256 MiB at the model's 256K context limit).
         if (
-            queries.shape[1] in _SPARSE_GQA_QUERY_HEADS
+            packed_tq_cache is None
+            and queries.shape[1] in _SPARSE_GQA_QUERY_HEADS
             and queries.shape[3] == 256
             and keys.shape[1] == 2
             and queries.dtype in {mx.float16, mx.bfloat16}
@@ -2158,6 +2163,25 @@ def contiguous_causal_gathered_qsa(
                 selected_block_rows = mx.sort(selected_block_rows, axis=-1)
 
             selected_count = mx.minimum(complete_counts, block_budget)
+
+            if packed_tq_cache is not None:
+                from .qsa_turboquant import qsa_turboquant_prefill
+
+                tq_out = qsa_turboquant_prefill(
+                    queries[:, :, start:stop],
+                    packed_tq_cache.packed[..., :key_tokens, :],
+                    packed_tq_cache.key_codec,
+                    packed_tq_cache.value_codec,
+                    selected_block_rows,
+                    q_offset=query_start + start,
+                    compress_ratio=ratio,
+                    scale=head_dim**-0.5,
+                )
+                if tq_out is not None:
+                    outputs.append(tq_out)
+                    continue
+                if keys is None or values is None:
+                    keys, values = packed_tq_cache.dequantize_for_apc()
 
             nax_output = _nax_sparse_gqa_attention(
                 queries[:, :, start:stop],

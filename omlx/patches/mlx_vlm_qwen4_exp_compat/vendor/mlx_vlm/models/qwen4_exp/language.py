@@ -570,12 +570,16 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     def extract(self, idx):
         cache = QSAKVCache()
         if self.keys is not None:
-            cache.keys = mx.contiguous(
-                self.keys[idx : idx + 1, :, : self.offset, :]
-            )
-            cache.values = mx.contiguous(
-                self.values[idx : idx + 1, :, : self.offset, :]
-            )
+            if self.keys.shape[0] == 1 and idx == 0:
+                cache.keys = self.keys[:, :, : self.offset, :]
+                cache.values = self.values[:, :, : self.offset, :]
+            else:
+                cache.keys = mx.contiguous(
+                    self.keys[idx : idx + 1, :, : self.offset, :]
+                )
+                cache.values = mx.contiguous(
+                    self.values[idx : idx + 1, :, : self.offset, :]
+                )
             cache.offset = self.offset
             cache._geometric_capacity_managed = False
         if self.index_keys is not None:
@@ -2056,12 +2060,10 @@ class QSATurboQuantKVCache(_TurboQuantRows, _QSAIndexerCache):
         copy.key_codec, copy.value_codec = self.key_codec, self.value_codec
         copy.kv_dtype = self.kv_dtype
         if self.packed is not None:
-            copy.packed = mx.contiguous(self.packed[..., : self.offset, :])
+            copy.packed = self.packed[..., : self.offset, :]
             copy.offset = self.offset
         if self.index_keys is not None:
-            copy._restore_indexer_state(
-                mx.contiguous(self.index_keys), mx.contiguous(self.index_position_ids)
-            )
+            copy._restore_indexer_state(self.index_keys, self.index_position_ids)
         return copy
 
     def filter(self, batch_indices):
@@ -2834,9 +2836,20 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         text_position_ids, rotary_position_ids = _split_text_mrope_positions(
             position_ids, batch, length, past_len
         )
-        queries, keys, values, gate, _ = self._prepare_projected_qkv(
-            q_proj_output, keys, values, cache, rotary_position_ids, None, None
+        use_packed_prefill = (
+            isinstance(cache, QSATurboQuantKVCache)
+            and batch == 1
+            and past_len + length > self.indexer.token_budget + self.indexer.compress_ratio
         )
+        if use_packed_prefill:
+            queries, gate = self._prepare_projected_qkv_packed(
+                q_proj_output, keys, values, cache, rotary_position_ids
+            )
+            keys = values = None
+        else:
+            queries, keys, values, gate, _ = self._prepare_projected_qkv(
+                q_proj_output, keys, values, cache, rotary_position_ids, None, None
+            )
 
         projected = (
             _target_verify_linear(self.indexer.index_qk_proj, x)
@@ -2875,11 +2888,16 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             dense_rows -= 1  # Gathered QSA needs at least two query rows.
         outputs = []
         if dense_rows:
+            if use_packed_prefill:
+                d_keys, d_values = cache._dequantize(past_len + dense_rows)
+            else:
+                d_keys = keys[:, :, : past_len + dense_rows]
+                d_values = values[:, :, : past_len + dense_rows]
             outputs.append(
                 mx.fast.scaled_dot_product_attention(
                     queries[:, :, :dense_rows],
-                    keys[:, :, : past_len + dense_rows],
-                    values[:, :, : past_len + dense_rows],
+                    d_keys,
+                    d_values,
                     scale=self.scale,
                     mask="causal",
                 ).transpose(0, 2, 1, 3)
@@ -2902,6 +2920,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     index_key_norm=self.indexer.k_layernorm,
                     apply_index_rope=self.indexer._apply_rope,
                     pooled_index_keys=pooled_index_keys,
+                    packed_tq_cache=cache if use_packed_prefill else None,
                 )
             )
         output = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
@@ -3898,6 +3917,58 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 pos_ndim,
             )
         )
+
+    def _prepare_projected_qkv_packed(
+        self,
+        q_proj_output,
+        keys,
+        values,
+        cache: QSATurboQuantKVCache,
+        position_ids,
+    ):
+        """Prepare Q/K/V and append to QSATurboQuantKVCache WITHOUT full-prefix FP16 unpack."""
+        batch, length, _ = q_proj_output.shape
+        offset = cache.offset
+        rope_positions = position_ids
+        if rope_positions is None:
+            rope_positions = mx.tile(
+                mx.expand_dims(mx.arange(offset, offset + length), axis=0), (3, 1, 1)
+            )
+        if self._prep_ready(q_proj_output, rope_positions.ndim):
+            _, gate = mx.split(
+                q_proj_output.reshape(batch, length, self.num_attention_heads, -1),
+                2,
+                axis=-1,
+            )
+            gate = gate.reshape(batch, length, -1)
+            values = values.reshape(
+                batch, length, self.num_key_value_heads, -1
+            ).transpose(0, 2, 1, 3)
+            queries, keys = self._prep_qk(
+                q_proj_output.reshape(length, -1),
+                keys.reshape(length, -1),
+                rope_positions,
+            )
+        else:
+            q_split = q_proj_output.reshape(
+                batch, length, self.num_attention_heads, -1
+            )
+            queries, gate = mx.split(q_split, 2, axis=-1)
+            gate = gate.reshape(batch, length, -1)
+            queries = self.q_norm(queries).transpose(0, 2, 1, 3)
+            keys = self.k_norm(
+                keys.reshape(batch, length, self.num_key_value_heads, -1)
+            ).transpose(0, 2, 1, 3)
+            values = values.reshape(
+                batch, length, self.num_key_value_heads, -1
+            ).transpose(0, 2, 1, 3)
+            cos, sin = self.rotary_emb(values, rope_positions)
+            from .language import apply_multimodal_rotary_pos_emb
+            queries, keys = apply_multimodal_rotary_pos_emb(
+                queries, keys, cos, sin, self.rotary_emb.mrope_section
+            )
+        cache._append(keys, values)
+        return queries, gate
 
     def _prepare_projected_qkv(
         self,

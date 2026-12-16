@@ -755,6 +755,140 @@ _TQ_PASS1_SOURCE = r"""
 """
 
 
+
+# Single-pass packed TQ4/TQ8 prefill attention over selected block rows:
+# reads cache.packed directly with zero full-prefix FP16 dequantization.
+_TQ_PREFILL_SOURCE = r"""
+    constexpr int BD = 32;
+    constexpr int TK = 4;
+    constexpr int per_lane = D / BD;
+    constexpr int WK = D * KBITS / 32;
+    constexpr int WV = D * VBITS / 32;
+    typedef float U;
+
+    thread U q[per_lane];
+    thread U o[per_lane] = {0};
+
+    const uint simd_lid = thread_index_in_simdgroup;
+    const int kv_head_idx = threadgroup_position_in_grid.x;
+    const int row = threadgroup_position_in_grid.y;
+    const int gqa_factor = threads_per_threadgroup.y;
+    const int num_q_heads = threadgroups_per_grid.x * gqa_factor;
+    const int q_head_idx = gqa_factor * kv_head_idx + thread_position_in_threadgroup.y;
+
+    const int visible = q_offset[0] + row + 1;
+    const int complete = visible / R;
+    const int tail = visible - complete * R;
+    const int sel_blocks = min(complete, W);
+    const int sel_tokens = sel_blocks * R;
+    const int N = sel_tokens + tail;
+
+    const device int* row_blocks = block_rows + long(row) * W;
+    const device uint* head = kv + kv_head_idx * kv_strides[1];
+    const long seq = kv_strides[2];
+
+    const device T* qp = queries + q_head_idx * queries_strides[1]
+        + row * queries_strides[2];
+    for (int i = 0; i < per_lane; i++) {
+        const int c = simd_lid * per_lane + i;
+        q[i] = static_cast<U>(qp[c * queries_strides[3]]) * k_signs[c];
+    }
+    qsa_tq_hadamard<per_lane>(q, simd_lid);
+    const U q_scale = scale[0] * metal::rsqrt(U(D));
+    for (int i = 0; i < per_lane; i++) {
+        q[i] *= q_scale;
+    }
+
+    U max_score = Limits<U>::finite_min;
+    U sum_exp_score = 0.0f;
+
+    constexpr int KCW = 32 / KBITS;
+    constexpr int VCW = 32 / VBITS;
+    constexpr uint k_mask = (1u << KBITS) - 1u;
+    constexpr uint v_mask = (1u << VBITS) - 1u;
+    threadgroup float tile_k[TK * D];
+    threadgroup float tile_v[TK * D];
+    threadgroup float tile_norms[TK * 2];
+    const uint tid = thread_position_in_threadgroup.y * BD + simd_lid;
+    const uint n_threads = threads_per_threadgroup.y * BD;
+
+    for (int i = 0; i < N; i += TK) {
+        const int nt = min(TK, N - i);
+        for (uint w = tid; w < uint(nt * (WK + WV)); w += n_threads) {
+            const int t = w / (WK + WV);
+            const int x = w % (WK + WV);
+            const int pos = i + t;
+            const long real_tok = pos < sel_tokens
+                ? long(row_blocks[pos / R]) * R + (pos % R)
+                : long(complete) * R + (pos - sel_tokens);
+            const uint word = head[real_tok * seq + x];
+            if (x < WK) {
+                for (int c = 0; c < KCW; c++) {
+                    tile_k[t * D + x * KCW + c] = k_codebook[(word >> (c * KBITS)) & k_mask];
+                }
+            } else {
+                for (int c = 0; c < VCW; c++) {
+                    tile_v[t * D + (x - WK) * VCW + c] =
+                        v_codebook[(word >> (c * VBITS)) & v_mask];
+                }
+            }
+        }
+        if (tid < uint(nt * 2)) {
+            const int t = tid >> 1;
+            const int pos = i + t;
+            const long real_tok = pos < sel_tokens
+                ? long(row_blocks[pos / R]) * R + (pos % R)
+                : long(complete) * R + (pos - sel_tokens);
+            tile_norms[tid] = as_type<float>(
+                head[real_tok * seq + WK + WV + (tid & 1)]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        U scores[TK];
+        U tile_max = Limits<U>::finite_min;
+        for (int t = 0; t < nt; t++) {
+            const threadgroup float* kp = tile_k + t * D + simd_lid * per_lane;
+            U score = 0.0f;
+            for (int j = 0; j < per_lane; j++) {
+                score += q[j] * kp[j];
+            }
+            scores[t] = simd_sum(score) * tile_norms[2 * t];
+            tile_max = max(tile_max, scores[t]);
+        }
+        U new_max = max(max_score, tile_max);
+        if (new_max > max_score) {
+            U factor = fast::exp(max_score - new_max);
+            sum_exp_score *= factor;
+            for (int j = 0; j < per_lane; j++) {
+                o[j] *= factor;
+            }
+            max_score = new_max;
+        }
+        for (int t = 0; t < nt; t++) {
+            U p = fast::exp(scores[t] - max_score);
+            sum_exp_score += p;
+            const U w = p * tile_norms[2 * t + 1];
+            const threadgroup float* vp = tile_v + t * D + simd_lid * per_lane;
+            for (int j = 0; j < per_lane; j++) {
+                o[j] += w * vp[j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const U inv_sum = sum_exp_score == 0.0f ? 0.0f : (1.0f / sum_exp_score);
+    for (int j = 0; j < per_lane; j++) {
+        o[j] *= inv_sum;
+    }
+    qsa_tq_hadamard<per_lane>(o, simd_lid);
+    const U inv_sqrt_d = metal::rsqrt(U(D));
+    device T* outp = out + (long(row) * num_q_heads + q_head_idx) * D;
+    for (int j = 0; j < per_lane; j++) {
+        const int c = simd_lid * per_lane + j;
+        outp[c] = static_cast<T>(o[j] * inv_sqrt_d * v_signs[c]);
+    }
+"""
+
 # The codes, and the FP16 norm, that mlx-vlm's MSE codec stores.
 _TQ_PACK_SOURCE = r"""
     constexpr int per_lane = D / 32;
@@ -927,6 +1061,24 @@ def _kernels():
             header=_HADAMARD_HEADER,
             source=_TQ_PASS2_SOURCE,
             ensure_row_contiguous=True,
+        ),
+        "tq_prefill": mx.fast.metal_kernel(
+            name="omlx_qwen4_qsa_tq_prefill",
+            input_names=[
+                "queries",
+                "k_signs",
+                "v_signs",
+                "kv",
+                "k_codebook",
+                "v_codebook",
+                "block_rows",
+                "q_offset",
+                "scale",
+            ],
+            output_names=["out"],
+            header=_HADAMARD_HEADER,
+            source=_TQ_PREFILL_SOURCE,
+            ensure_row_contiguous=False,
         ),
     }
 
@@ -1430,3 +1582,80 @@ __all__ = [
     "turboquant_pack",
     "turboquant_unpack",
 ]
+
+
+def qsa_turboquant_prefill(
+    queries: mx.array,
+    packed: mx.array,
+    key_codec,
+    value_codec,
+    block_rows: mx.array,
+    *,
+    q_offset: int,
+    compress_ratio: int,
+    scale: float,
+) -> mx.array | None:
+    """Single-pass packed TQ4/TQ8 prefill attention over selected block rows.
+    Returns ``[1, chunk_tokens, query_heads, head_dim]`` or None."""
+    if DISABLED or packed is None or queries.ndim != 4 or queries.shape[0] != 1:
+        return None
+    plan = _codec_plan(key_codec, value_codec)
+    if plan is None:
+        return None
+    head_dim, k_bits, v_bits, k_signs, v_signs = plan
+    _, query_heads, rows, q_dim = queries.shape
+    kv_heads = packed.shape[1]
+    dtype = queries.dtype
+    if (
+        q_dim != head_dim
+        or dtype not in (mx.float16, mx.bfloat16)
+        or query_heads % kv_heads
+        or block_rows.ndim != 3
+        or block_rows.shape[0] != 1
+        or block_rows.shape[1] != rows
+    ):
+        return None
+    selected_width = int(block_rows.shape[2])
+    signature = (
+        "tq_prefill",
+        dtype,
+        query_heads,
+        kv_heads,
+        head_dim,
+        k_bits,
+        v_bits,
+        compress_ratio,
+        selected_width,
+    )
+    if signature in _FAILED:
+        return None
+
+    def build():
+        kernels = _kernels()
+        return kernels["tq_prefill"](
+            inputs=[
+                queries,
+                k_signs.astype(mx.float32),
+                v_signs.astype(mx.float32),
+                packed,
+                key_codec.codebook.astype(mx.float32),
+                value_codec.codebook.astype(mx.float32),
+                mx.contiguous(block_rows.astype(mx.int32)),
+                _past(q_offset),
+                _scalar(scale),
+            ],
+            template=[
+                ("T", dtype),
+                ("D", head_dim),
+                ("KBITS", k_bits),
+                ("VBITS", v_bits),
+                ("R", compress_ratio),
+                ("W", selected_width),
+            ],
+            grid=(32 * kv_heads, (query_heads // kv_heads) * rows, 1),
+            threadgroup=(32, query_heads // kv_heads, 1),
+            output_shapes=[(1, rows, query_heads, head_dim)],
+            output_dtypes=[dtype],
+        )[0]
+
+    return _run(signature, build)
