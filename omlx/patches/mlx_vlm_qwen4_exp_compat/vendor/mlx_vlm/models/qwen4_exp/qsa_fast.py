@@ -905,13 +905,12 @@ _DECODE_SDPA_PASS1_SOURCE = r"""
 """
 
 _DECODE_SDPA_PASS2_SOURCE = r"""
-    constexpr int BN = 32;
     constexpr int BD = 32;
     constexpr int elem_per_thread = D / BD;
     typedef float U;
 
     thread U o[elem_per_thread] = {0};
-    threadgroup U outputs[BN * BD];
+    threadgroup U outputs[BD * BN];
 
     const uint simd_gid = simdgroup_index_in_threadgroup;
     const uint simd_lid = thread_index_in_simdgroup;
@@ -924,14 +923,14 @@ _DECODE_SDPA_PASS2_SOURCE = r"""
     U sum_exp_score = 0.0;
     U max_score = Limits<U>::finite_min;
 
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        max_score = max(max_score, mp[simd_lid + BN * b]);
+    for (int b = 0; b < BLOCKS / BD; ++b) {
+        max_score = max(max_score, mp[simd_lid + BD * b]);
     }
     max_score = simd_max(max_score);
 
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        U factor = fast::exp(mp[simd_lid + BN * b] - max_score);
-        sum_exp_score += factor * sp[simd_lid + BN * b];
+    for (int b = 0; b < BLOCKS / BD; ++b) {
+        U factor = fast::exp(mp[simd_lid + BD * b] - max_score);
+        sum_exp_score += factor * sp[simd_lid + BD * b];
     }
     sum_exp_score = simd_sum(sum_exp_score);
 
@@ -946,17 +945,18 @@ _DECODE_SDPA_PASS2_SOURCE = r"""
     }
 
     for (int i = 0; i < elem_per_thread; i++) {
-        outputs[simd_lid * BD + simd_gid] = o[i];
+        outputs[simd_lid * BN + simd_gid] = o[i];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
-        o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    if (simd_lid == 0) {
-        for (int i = 0; i < elem_per_thread; i++) {
-            out[q_offset * D + simd_gid * elem_per_thread + i] = static_cast<T>(o[i]);
+        for (int c = 0; c < BD / BN; ++c) {
+            const uint out_sg = simd_gid + uint(c * BN);
+            const U val = simd_lid < uint(BN) ? outputs[out_sg * BN + simd_lid] : U(0);
+            U acc = simd_sum(val);
+            acc = sum_exp_score == 0 ? acc : (acc / sum_exp_score);
+            if (simd_lid == 0) {
+                out[q_offset * D + out_sg * elem_per_thread + i] = static_cast<T>(acc);
+            }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 """
 
@@ -1069,21 +1069,33 @@ def masked_decode_sdpa(
             ],
             output_dtypes=[dtype, mx.float32, mx.float32],
         )
-        output = pass_2(
-            inputs=[partials, sums, maxs],
-            template=[("T", dtype), ("D", head_dim), ("BLOCKS", blocks)],
-            grid=(query_heads * 1024, 1, 1),
-            threadgroup=(1024, 1, 1),
-            output_shapes=[(1, query_heads, 1, head_dim)],
-            output_dtypes=[dtype],
-        )[0]
-        signature = (dtype, head_dim, gqa_factor, blocks)
-        if signature not in _DECODE_SDPA_VALIDATED:
-            with _DECODE_SDPA_LOCK:
-                if signature not in _DECODE_SDPA_VALIDATED:
-                    mx.eval(output)
-                    _DECODE_SDPA_VALIDATED.add(signature)
-        return output
+        last_err = None
+        for bn in (32, 16):
+            sig = ("p2", dtype, head_dim, gqa_factor, blocks, bn)
+            if sig in _DECODE_SELECT_FAILED:
+                continue
+            tg = bn * 32
+            try:
+                output = pass_2(
+                    inputs=[partials, sums, maxs],
+                    template=[("T", dtype), ("D", head_dim), ("BLOCKS", blocks), ("BN", bn)],
+                    grid=(query_heads * tg, 1, 1),
+                    threadgroup=(tg, 1, 1),
+                    output_shapes=[(1, query_heads, 1, head_dim)],
+                    output_dtypes=[dtype],
+                )[0]
+                if sig not in _DECODE_SDPA_VALIDATED:
+                    with _DECODE_SDPA_LOCK:
+                        if sig not in _DECODE_SDPA_VALIDATED:
+                            mx.eval(output)
+                            _DECODE_SDPA_VALIDATED.add(sig)
+                return output
+            except Exception as err:
+                _DECODE_SELECT_FAILED[sig] = str(err)
+                last_err = err
+        if last_err is not None:
+            raise last_err
+        return None
     except Exception:
         _DECODE_SDPA_DISABLED = True
         return None
@@ -1221,13 +1233,12 @@ _DECODE_SDPA_ROWS_PASS1_SOURCE = r"""
 """
 
 _DECODE_SDPA_ROWS_PASS2_SOURCE = r"""
-    constexpr int BN = 32;
     constexpr int BD = 32;
     constexpr int elem_per_thread = D / BD;
     typedef float U;
 
     thread U o[elem_per_thread] = {0};
-    threadgroup U outputs[BN * BD];
+    threadgroup U outputs[BD * BN];
 
     const uint simd_gid = simdgroup_index_in_threadgroup;
     const uint simd_lid = thread_index_in_simdgroup;
@@ -1243,14 +1254,14 @@ _DECODE_SDPA_ROWS_PASS2_SOURCE = r"""
     U sum_exp_score = 0.0;
     U max_score = Limits<U>::finite_min;
 
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        max_score = max(max_score, mp[simd_lid + BN * b]);
+    for (int b = 0; b < BLOCKS / BD; ++b) {
+        max_score = max(max_score, mp[simd_lid + BD * b]);
     }
     max_score = simd_max(max_score);
 
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        U factor = fast::exp(mp[simd_lid + BN * b] - max_score);
-        sum_exp_score += factor * sp[simd_lid + BN * b];
+    for (int b = 0; b < BLOCKS / BD; ++b) {
+        U factor = fast::exp(mp[simd_lid + BD * b] - max_score);
+        sum_exp_score += factor * sp[simd_lid + BD * b];
     }
     sum_exp_score = simd_sum(sum_exp_score);
 
@@ -1265,18 +1276,19 @@ _DECODE_SDPA_ROWS_PASS2_SOURCE = r"""
     }
 
     for (int i = 0; i < elem_per_thread; i++) {
-        outputs[simd_lid * BD + simd_gid] = o[i];
+        outputs[simd_lid * BN + simd_gid] = o[i];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
-        o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    if (simd_lid == 0) {
-        const int out_base = q_offset * D + simd_gid * elem_per_thread;
-        for (int i = 0; i < elem_per_thread; i++) {
-            out[out_base + i] = static_cast<T>(o[i]) * gate[out_base + i];
+        for (int c = 0; c < BD / BN; ++c) {
+            const uint out_sg = simd_gid + uint(c * BN);
+            const U val = simd_lid < uint(BN) ? outputs[out_sg * BN + simd_lid] : U(0);
+            U acc = simd_sum(val);
+            acc = sum_exp_score == 0 ? acc : (acc / sum_exp_score);
+            if (simd_lid == 0) {
+                const int out_idx = q_offset * D + out_sg * elem_per_thread + i;
+                out[out_idx] = static_cast<T>(acc) * gate[out_idx];
+            }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 """
 
@@ -1392,21 +1404,33 @@ def masked_decode_sdpa_rows(
             ],
             output_dtypes=[dtype, mx.float32, mx.float32],
         )
-        output = pass_2(
-            inputs=[partials, sums, maxs, gate],
-            template=[("T", dtype), ("D", head_dim), ("BLOCKS", blocks)],
-            grid=(query_heads * 1024, rows, 1),
-            threadgroup=(1024, 1, 1),
-            output_shapes=[(1, rows, query_heads * head_dim)],
-            output_dtypes=[dtype],
-        )[0]
-        signature = ("rows", dtype, head_dim, gqa_factor, blocks)
-        if signature not in _DECODE_SDPA_VALIDATED:
-            with _DECODE_SDPA_LOCK:
-                if signature not in _DECODE_SDPA_VALIDATED:
-                    mx.eval(output)
-                    _DECODE_SDPA_VALIDATED.add(signature)
-        return output
+        last_err = None
+        for bn in (32, 16):
+            sig = ("rows_p2", dtype, head_dim, gqa_factor, blocks, bn)
+            if sig in _DECODE_SELECT_FAILED:
+                continue
+            tg = bn * 32
+            try:
+                output = pass_2(
+                    inputs=[partials, sums, maxs, gate],
+                    template=[("T", dtype), ("D", head_dim), ("BLOCKS", blocks), ("BN", bn)],
+                    grid=(query_heads * tg, rows, 1),
+                    threadgroup=(tg, 1, 1),
+                    output_shapes=[(1, rows, query_heads * head_dim)],
+                    output_dtypes=[dtype],
+                )[0]
+                if sig not in _DECODE_SDPA_VALIDATED:
+                    with _DECODE_SDPA_LOCK:
+                        if sig not in _DECODE_SDPA_VALIDATED:
+                            mx.eval(output)
+                            _DECODE_SDPA_VALIDATED.add(sig)
+                return output
+            except Exception as err:
+                _DECODE_SELECT_FAILED[sig] = str(err)
+                last_err = err
+        if last_err is not None:
+            raise last_err
+        return None
     except Exception:
         _DECODE_SDPA_DISABLED = True
         return None
