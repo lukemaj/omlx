@@ -668,7 +668,9 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         return min(spare, max_tokens + _GATHERED_BATCH_MAX_QUERY)
 
     def _reserved_capacity(self, tokens: int) -> int:
-        return -(-int(tokens) // self.step) * self.step
+        t = int(tokens)
+        gran = 4096 if t >= 16384 else self.step
+        return -(-t // gran) * gran
 
     def _restored_index_growth(self) -> int:
         """Extra columns needed by the first append after prefix restore."""
@@ -1968,11 +1970,16 @@ class QSATurboQuantKVCache(_TurboQuantRows, _QSAIndexerCache):
             buffer[..., : self.offset, :] = self.packed[..., : self.offset, :]
         self.packed = buffer
 
+    def _reserved_capacity(self, tokens: int) -> int:
+        t = int(tokens)
+        gran = 4096 if t >= 16384 else self.step
+        return -(-t // gran) * gran
+
     def prefill_capacity_bytes(self, tokens: int) -> int:
         """Bytes ``reserve_prefill_capacity(tokens)`` would add."""
         if self.packed is None:
             return 0
-        added = -(-int(tokens) // self.step) * self.step - self.packed.shape[2]
+        added = self._reserved_capacity(tokens) - self.packed.shape[2]
         return added * self.packed.nbytes // self.packed.shape[2] if added > 0 else 0
 
     def prefill_spare_bytes(self) -> int:
@@ -1987,7 +1994,7 @@ class QSATurboQuantKVCache(_TurboQuantRows, _QSAIndexerCache):
         Returns the arrays to evaluate."""
         if not self.prefill_capacity_bytes(tokens):
             return []
-        self._grow(self.packed.shape, -(-int(tokens) // self.step) * self.step)
+        self._grow(self.packed.shape, self._reserved_capacity(tokens))
         return [self.packed]
 
     def _dequantize(self, end: int):
@@ -2223,7 +2230,15 @@ def _fused_tile(rows: int) -> tuple[int, int, bool]:
     take the unrolled tile inside ``unrolled_tile_ok``."""
     if rows == 1:
         return 1, 2, False
-    return (2, 4, True) if rows % 2 == 0 else (1, 4, True)
+    if rows == 2:
+        return 2, 2, True
+    if rows % 2 == 0:
+        return 2, 4, True
+    if rows == 3:
+        return 3, 4, True
+    if rows in (5, 7):
+        return rows, 2, True
+    return 1, 4, True
 
 
 class Qwen4ExpRMSNorm(nn.Module):
