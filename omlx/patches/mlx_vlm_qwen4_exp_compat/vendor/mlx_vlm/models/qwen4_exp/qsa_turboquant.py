@@ -1332,6 +1332,26 @@ def qsa_turboquant_attention(
     if codecs is None:
         return None
     head_dim, k_bits, v_bits, k_signs, v_signs = codecs
+    k_signs_f32 = getattr(key_codec, "_omlx_f32_signs", None)
+    if k_signs_f32 is None:
+        k_signs_f32 = k_signs.astype(mx.float32)
+        mx.eval(k_signs_f32)
+        key_codec._omlx_f32_signs = k_signs_f32
+    v_signs_f32 = getattr(value_codec, "_omlx_f32_signs", None)
+    if v_signs_f32 is None:
+        v_signs_f32 = v_signs.astype(mx.float32)
+        mx.eval(v_signs_f32)
+        value_codec._omlx_f32_signs = v_signs_f32
+    k_cb_f32 = getattr(key_codec, "_omlx_f32_cb", None)
+    if k_cb_f32 is None:
+        k_cb_f32 = key_codec.codebook.astype(mx.float32)
+        mx.eval(k_cb_f32)
+        key_codec._omlx_f32_cb = k_cb_f32
+    v_cb_f32 = getattr(value_codec, "_omlx_f32_cb", None)
+    if v_cb_f32 is None:
+        v_cb_f32 = value_codec.codebook.astype(mx.float32)
+        mx.eval(v_cb_f32)
+        value_codec._omlx_f32_cb = v_cb_f32
     if (
         queries.ndim != 4
         or queries.shape[3] != head_dim
@@ -1428,10 +1448,10 @@ def qsa_turboquant_attention(
                 partials, sums, maxs = kernels["tq_pass1"](
                     inputs=[
                         queries,
-                        k_signs.astype(mx.float32),
+                        k_signs_f32,
                         packed,
-                        key_codec.codebook.astype(mx.float32),
-                        value_codec.codebook.astype(mx.float32),
+                        k_cb_f32,
+                        v_cb_f32,
                         tokens,
                         past,
                         _scalar(scale),
@@ -1457,7 +1477,7 @@ def qsa_turboquant_attention(
                 )
                 pass2_tg = pass2_bn * 32
                 return kernels["tq_pass2"](
-                    inputs=[partials, sums, maxs, v_signs.astype(mx.float32)],
+                    inputs=[partials, sums, maxs, v_signs_f32],
                     template=[
                         ("T", dtype),
                         ("D", head_dim),
