@@ -4158,13 +4158,21 @@ class VLMBatchedEngine(BaseEngine):
 
             token_ids: List[int] = []
             if isinstance(prompt, TokenizedPrompt):
+                src_ids = prompt.token_ids
                 pads = iter(grids)
-                for token in prompt.token_ids:
-                    if token == it_id:
-                        t, h, w = next(pads)
-                        token_ids.extend([it_id] * ((t * h * w) // merge_sq))
-                    else:
-                        token_ids.append(token)
+                pos = 0
+                n_src = len(src_ids)
+                while pos < n_src:
+                    try:
+                        idx = src_ids.index(it_id, pos)
+                    except ValueError:
+                        token_ids.extend(src_ids[pos:])
+                        break
+                    if idx > pos:
+                        token_ids.extend(src_ids[pos:idx])
+                    t, h, w = next(pads)
+                    token_ids.extend([it_id] * ((t * h * w) // merge_sq))
+                    pos = idx + 1
             else:
                 chunks = prompt.split(marker)
                 for k, chunk in enumerate(chunks):
@@ -4178,23 +4186,22 @@ class VLMBatchedEngine(BaseEngine):
                         token_ids.append(ve_id)
 
             combined = mx.concatenate(feats, axis=0)
-            pad_total = sum(1 for t in token_ids if t == it_id)
+            pad_total = token_ids.count(it_id)
             if pad_total != combined.shape[0]:
                 return None
 
             pixel_values = (
                 miss_pv if miss_idx else mx.zeros((0, 1), dtype=mx.float32)
             )
+            input_ids_arr = mx.array([token_ids])
             return {
-                "input_ids": mx.array([token_ids]),
+                "input_ids": input_ids_arr,
                 "attention_mask": mx.ones((1, len(token_ids)), dtype=mx.int32),
                 # Non-None empty tensor keeps the model's multimodal branch
                 # taken; with cached_image_features the tower skips it anyway.
                 "pixel_values": pixel_values,
                 "image_grid_thw": mx.array(grids),
-                "mm_token_type_ids": mx.array(
-                    [[1 if t == it_id else 0 for t in token_ids]]
-                ),
+                "mm_token_type_ids": (input_ids_arr == it_id).astype(mx.int32),
                 "cached_image_features": combined,
             }
         except Exception:
@@ -6546,18 +6553,35 @@ class VLMBatchedEngine(BaseEngine):
                 is_partial=is_partial,
             )[0]
         else:
-            prompt = self._apply_chat_template(
-                text_messages,
-                template_tools,
-                chat_template_kwargs=chat_template_kwargs,
-                is_partial=is_partial,
+            if hasattr(self._tokenizer, "_encode_chat_segments"):
+                prompt = self._render_vlm_prompt(
+                    text_messages,
+                    model_type=self.model_type
+                    or _read_config_model_type(self._model_name)
+                    or "",
+                    num_images=0,
+                    num_audios=0,
+                    num_videos=0,
+                    chat_template_kwargs=chat_template_kwargs,
+                    tools=template_tools,
+                    is_partial=is_partial,
+                )[0]
+            else:
+                prompt = self._apply_chat_template(
+                    text_messages,
+                    template_tools,
+                    chat_template_kwargs=chat_template_kwargs,
+                    is_partial=is_partial,
+                )
+        if isinstance(prompt, TokenizedPrompt):
+            token_ids = list(prompt.token_ids)
+        else:
+            token_ids = encode_prompt(
+                self._tokenizer,
+                getattr(self, "_prefix_tokens", None),
+                prompt,
+                add_special_tokens=not for_generation,
             )
-        token_ids = encode_prompt(
-            self._tokenizer,
-            getattr(self, "_prefix_tokens", None),
-            prompt,
-            add_special_tokens=not for_generation,
-        )
         if guard is not None:
             token_ids = guard.restore_ids(token_ids)
             prompt = guard.restore_prompt(prompt)

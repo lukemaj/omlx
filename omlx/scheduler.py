@@ -6235,15 +6235,31 @@ class Scheduler:
                 )
                 return 0
         with mx.stream(self._stream):
-            for c, capacity in plans:
-                if type(c) in _STEP_GROWN_KV_CACHE_TYPES:
-                    mx.eval(_grow_kv_capacity(c, capacity))
-                else:
-                    mx.eval(c.reserve_prefill_capacity(capacity))
-                # Return each replaced buffer before growing the next cache,
-                # so a large restored prefix is never held twice across all
-                # layers. Nothing later reuses these sizes.
+            batch_reserve = (
+                target <= 0 or (current + total * 2 + floor < target)
+            )
+            if batch_reserve:
+                eval_arrays = []
+                for c, capacity in plans:
+                    if type(c) in _STEP_GROWN_KV_CACHE_TYPES:
+                        res = _grow_kv_capacity(c, capacity)
+                    else:
+                        res = c.reserve_prefill_capacity(capacity)
+                    if res:
+                        if isinstance(res, (list, tuple)):
+                            eval_arrays.extend(res)
+                        else:
+                            eval_arrays.append(res)
+                if eval_arrays:
+                    mx.eval(*eval_arrays)
                 _sync_and_clear_cache(self._stream)
+            else:
+                for c, capacity in plans:
+                    if type(c) in _STEP_GROWN_KV_CACHE_TYPES:
+                        mx.eval(_grow_kv_capacity(c, capacity))
+                    else:
+                        mx.eval(c.reserve_prefill_capacity(capacity))
+                    _sync_and_clear_cache(self._stream)
         self._prefill_chunk_pool = None
         logger.info(
             "Reserved prefill capacity for %d tokens across %d caches (+%.2fGB)",
@@ -11329,8 +11345,30 @@ class Scheduler:
         return extracted, model_cache_config
 
     @staticmethod
-    def _common_prefix_len(a: list[int], b: list[int]) -> int:
+    def _common_prefix_len(a: Any, b: Any) -> int:
         n = min(len(a), len(b))
+        if n == 0:
+            return 0
+        if n >= 256:
+            try:
+                aa = a if isinstance(a, array) else array("i", a)
+                bb = b if isinstance(b, array) else array("i", b)
+                if aa.typecode == bb.typecode:
+                    itemsize = aa.itemsize
+                    va = memoryview(aa).cast("B")
+                    vb = memoryview(bb).cast("B")
+                    if va[: n * itemsize] == vb[: n * itemsize]:
+                        return n
+                    lo, hi = 0, n
+                    while lo < hi:
+                        mid = (lo + hi + 1) // 2
+                        if va[lo * itemsize : mid * itemsize] == vb[lo * itemsize : mid * itemsize]:
+                            lo = mid
+                        else:
+                            hi = mid - 1
+                    return lo
+            except (OverflowError, TypeError, ValueError):
+                pass
         for i in range(n):
             if a[i] != b[i]:
                 return i
@@ -11403,10 +11441,16 @@ class Scheduler:
             }
             return
         keys = _cache_keys(request)
+        try:
+            prompt_probe: Any = (
+                prompt if isinstance(prompt, array) else array("i", prompt)
+            )
+        except (OverflowError, TypeError, ValueError):
+            prompt_probe = prompt
         best_id, best_seq, best_p = None, None, -1
         for ref_id, seq, seq_keys in list(self._cache_probe_seqs):
             p = self._common_key_prefix_len(
-                self._common_prefix_len(prompt, seq), keys, seq_keys
+                self._common_prefix_len(prompt_probe, seq), keys, seq_keys
             )
             if p > best_p:
                 best_id, best_seq, best_p = ref_id, seq, p
