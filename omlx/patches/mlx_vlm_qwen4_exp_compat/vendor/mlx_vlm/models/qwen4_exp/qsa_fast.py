@@ -81,8 +81,9 @@ def _native_causal_query_chunk(key_tokens: int) -> int:
 # Tests set _DECODE_SELECT_DISABLED to compare against the MLX ops.
 _DECODE_SELECT_DISABLED = False
 _DECODE_SELECT_THREADS = 1024
+_DECODE_SELECT_TG_CANDIDATES = (1024, 512, 256, 128)
 # Keys held per thread; larger block banks keep the MLX ops.
-_DECODE_SELECT_MAX_PER_THREAD = 32
+_DECODE_SELECT_MAX_PER_THREAD = 128
 _DECODE_SELECT_KERNELS: dict[str, object] = {}
 _DECODE_SELECT_VALIDATED: set[tuple] = set()
 # Failed template signatures and their errors. Register use grows with PER, so
@@ -118,7 +119,6 @@ inline uint qsa_order_key(float score) {
 """
 
 _DECODE_SELECT_PROLOGUE = r"""
-    constexpr uint TG = 1024;
     const uint n = uint(head_scores_shape[head_scores_ndim - 1]);
     const float div = divisor[0];
     const uint tid = thread_position_in_threadgroup.x;
@@ -139,7 +139,6 @@ _DECODE_SELECT_PROLOGUE = r"""
 """
 
 _DECODE_SELECT_ROWS_PROLOGUE = r"""
-    constexpr uint TG = 1024;
     const uint row = threadgroup_position_in_grid.y;
     const uint rows = uint(head_scores_shape[2]);
     const uint past = uint(past_len[0]);
@@ -173,7 +172,6 @@ _DECODE_SELECT_ROWS_PROLOGUE = r"""
 """
 
 _DECODE_SELECT_SCORES_ROWS_PROLOGUE = r"""
-    constexpr uint TG = 1024;
     const uint row = threadgroup_position_in_grid.y;
     const uint rows = uint(iq_shape[2]);
     const uint past = uint(past_len[0]);
@@ -232,8 +230,8 @@ _DECODE_SELECT_RADIX_CORE = r"""
     uint remaining = K;
     for (uint pass = 0; pass < 4; ++pass) {
         const uint shift = 24 - 8 * pass;
-        if (tid < 256) {
-            atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        for (uint b = tid; b < 256u; b += TG) {
+            atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = 0; j < PER; ++j) {
@@ -280,16 +278,23 @@ _DECODE_SELECT_RADIX_CORE = r"""
     // Bit j of `hits`: block j * TG + tid is selected. Ties rank by block
     // index: chunk j holds blocks [j * TG, (j + 1) * TG), and the simdgroups'
     // tie counts of every chunk meet in threadgroup memory at once.
-    uint hits = 0;
+    constexpr uint WORDS = (PER + 31u) / 32u;
+    uint hits[WORDS];
+    for (uint w = 0; w < WORDS; ++w) {
+        hits[w] = 0u;
+    }
     if (skip == 0) {
         for (uint j = 0; j < PER; ++j) {
-            hits |= uint(j * TG + tid < n && keys[j] >= threshold) << j;
+            hits[j >> 5] |= uint(j * TG + tid < n && keys[j] >= threshold) << (j & 31u);
         }
     } else {
-        uint ties = 0;
+        uint ties[WORDS];
+        for (uint w = 0; w < WORDS; ++w) {
+            ties[w] = 0u;
+        }
         for (uint j = 0; j < PER; ++j) {
             const uint tie = uint(j * TG + tid < n && keys[j] == threshold);
-            ties |= tie << j;
+            ties[j >> 5] |= tie << (j & 31u);
             const uint simd_ties = simd_sum(tie);
             if (lane == 0) {
                 sg_counts[j][sg] = simd_ties;
@@ -298,11 +303,11 @@ _DECODE_SELECT_RADIX_CORE = r"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint carry = 0;
         for (uint j = 0; j < PER; ++j) {
-            const uint v = sg_counts[j][lane];
+            const uint v = lane < (TG / 32u) ? sg_counts[j][lane] : 0u;
             const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
-            const uint tie = (ties >> j) & 1u;
+            const uint tie = (ties[j >> 5] >> (j & 31u)) & 1u;
             const uint rank = carry + before + simd_prefix_exclusive_sum(tie);
-            hits |= uint(j * TG + tid < n && (keys[j] > threshold || (tie && rank >= skip))) << j;
+            hits[j >> 5] |= uint(j * TG + tid < n && (keys[j] > threshold || (tie && rank >= skip))) << (j & 31u);
             carry += simd_sum(v);
         }
     }
@@ -315,7 +320,7 @@ _DECODE_SELECT_ROWS_MASK_EPILOGUE = r"""
     for (uint j = 0; j < PER; ++j) {
         const uint e = j * TG + tid;
         if (e < n) {
-            const bool hit = (hits >> j) & 1u;
+            const bool hit = (hits[j >> 5] >> (j & 31u)) & 1u;
             for (uint r = 0; r < R; ++r) {
                 out_row[e * R + r] = hit;
             }
@@ -347,7 +352,7 @@ _DECODE_SELECT_MASK_EPILOGUE = r"""
     for (uint j = 0; j < PER; ++j) {
         const uint e = j * TG + tid;
         if (e < n) {
-            const bool hit = (hits >> j) & 1u;
+            const bool hit = (hits[j >> 5] >> (j & 31u)) & 1u;
             for (uint r = 0; r < R; ++r) {
                 mask[e * R + r] = hit;
             }
@@ -367,7 +372,7 @@ _DECODE_SELECT_TOKENS_EPILOGUE = r"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     for (uint j = 0; j < PER; ++j) {
-        const uint simd_hits = simd_sum((hits >> j) & 1u);
+        const uint simd_hits = simd_sum((hits[j >> 5] >> (j & 31u)) & 1u);
         if (lane == 0) {
             sg_counts[j][sg] = simd_hits;
         }
@@ -375,9 +380,9 @@ _DECODE_SELECT_TOKENS_EPILOGUE = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint carry = 0;
     for (uint j = 0; j < PER; ++j) {
-        const uint v = sg_counts[j][lane];
+        const uint v = lane < (TG / 32u) ? sg_counts[j][lane] : 0u;
         const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
-        const uint hit = (hits >> j) & 1u;
+        const uint hit = (hits[j >> 5] >> (j & 31u)) & 1u;
         const uint rank = carry + before + simd_prefix_exclusive_sum(hit);
         if (hit) {
             const uint e = j * TG + tid;
@@ -427,60 +432,57 @@ def _decode_block_selection(
         or not 0 < block_topk < blocks
     ):
         return None
-    # As few keys per thread as the bank needs: each slot costs every radix
-    # pass a loop step and every tie-ranking chunk its barriers.
-    per_thread = 1
-    while per_thread * _DECODE_SELECT_THREADS < blocks:
-        per_thread *= 2
-    if per_thread > _DECODE_SELECT_MAX_PER_THREAD:
-        return None
     heads = int(head_scores.shape[1] * head_scores.shape[2])
     output = "tokens" if tokens else "mask"
-    signature = (output, heads, block_topk, compress_ratio, per_thread)
-    if signature in _DECODE_SELECT_FAILED:
-        return None
-    try:
-        kernel = _DECODE_SELECT_KERNELS.get(output)
-        if kernel is None:
-            kernel = mx.fast.metal_kernel(
-                name=f"omlx_qwen4_qsa_decode_select_{output}",
-                input_names=["head_scores", "divisor", "tail_in"],
-                output_names=[output],
-                header=_DECODE_SELECT_HEADER,
-                source=_DECODE_SELECT_SOURCE
-                + (_DECODE_SELECT_TOKENS_EPILOGUE if tokens else _DECODE_SELECT_MASK_EPILOGUE),
-                ensure_row_contiguous=True,
-            )
-            _DECODE_SELECT_KERNELS[output] = kernel
-        divisor = _DECODE_SELECT_DIVISORS.get(head_dim)
-        if divisor is None:
-            # The FP32 value MLX makes of the Python float in `scores / sqrt(d)`.
-            divisor = mx.array([math.sqrt(head_dim)], dtype=mx.float32)
-            mx.eval(divisor)
-            _DECODE_SELECT_DIVISORS[head_dim] = divisor
-        result = kernel(
-            inputs=[head_scores, divisor, _select_tail(tail)],
-            template=[
-                ("H", heads),
-                ("K", block_topk),
-                ("R", compress_ratio),
-                ("PER", per_thread),
-            ],
-            grid=(_DECODE_SELECT_THREADS, 1, 1),
-            threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
-            output_shapes=[
-                (1, block_topk * compress_ratio + tail) if tokens else (1, 1, 1, key_tokens)
-            ],
-            output_dtypes=[mx.int32 if tokens else mx.bool_],
-        )[0]
-        if signature not in _DECODE_SELECT_VALIDATED:
-            # Surface a pipeline failure while the MLX ops can still take over.
-            mx.eval(result)
-            _DECODE_SELECT_VALIDATED.add(signature)
-        return result
-    except Exception as error:
-        _DECODE_SELECT_FAILED[signature] = str(error)
-        return None
+    kernel = _DECODE_SELECT_KERNELS.get(output)
+    if kernel is None:
+        kernel = mx.fast.metal_kernel(
+            name=f"omlx_qwen4_qsa_decode_select_{output}",
+            input_names=["head_scores", "divisor", "tail_in"],
+            output_names=[output],
+            header=_DECODE_SELECT_HEADER,
+            source=_DECODE_SELECT_SOURCE
+            + (_DECODE_SELECT_TOKENS_EPILOGUE if tokens else _DECODE_SELECT_MASK_EPILOGUE),
+            ensure_row_contiguous=True,
+        )
+        _DECODE_SELECT_KERNELS[output] = kernel
+    divisor = _DECODE_SELECT_DIVISORS.get(head_dim)
+    if divisor is None:
+        divisor = mx.array([math.sqrt(head_dim)], dtype=mx.float32)
+        mx.eval(divisor)
+        _DECODE_SELECT_DIVISORS[head_dim] = divisor
+    for tg in _DECODE_SELECT_TG_CANDIDATES:
+        per_thread = _select_per_thread_for_tg(blocks, tg)
+        if per_thread is None:
+            continue
+        signature = (output, heads, block_topk, compress_ratio, tg, per_thread)
+        if signature in _DECODE_SELECT_FAILED:
+            continue
+        try:
+            result = kernel(
+                inputs=[head_scores, divisor, _select_tail(tail)],
+                template=[
+                    ("TG", tg),
+                    ("H", heads),
+                    ("K", block_topk),
+                    ("R", compress_ratio),
+                    ("PER", per_thread),
+                ],
+                grid=(tg, 1, 1),
+                threadgroup=(tg, 1, 1),
+                output_shapes=[
+                    (1, block_topk * compress_ratio + tail) if tokens else (1, 1, 1, key_tokens)
+                ],
+                output_dtypes=[mx.int32 if tokens else mx.bool_],
+            )[0]
+            if signature not in _DECODE_SELECT_VALIDATED:
+                mx.eval(result)
+                _DECODE_SELECT_VALIDATED.add(signature)
+            return result
+        except Exception as error:
+            _DECODE_SELECT_FAILED[signature] = str(error)
+            continue
+    return None
 
 
 def decode_block_selection_mask(
@@ -534,13 +536,23 @@ def _select_divisor(head_dim: int) -> mx.array:
     return divisor
 
 
-def _select_per_thread(blocks: int) -> int | None:
+def _select_per_thread_for_tg(blocks: int, tg: int) -> int | None:
     per_thread = 1
-    while per_thread * _DECODE_SELECT_THREADS < blocks:
+    while per_thread * tg < blocks:
         per_thread *= 2
     if per_thread > _DECODE_SELECT_MAX_PER_THREAD:
         return None
+    if per_thread * (tg // 32) > 4096:
+        return None
     return per_thread
+
+
+def _select_per_thread(blocks: int) -> int | None:
+    for tg in _DECODE_SELECT_TG_CANDIDATES:
+        pt = _select_per_thread_for_tg(blocks, tg)
+        if pt is not None:
+            return pt
+    return None
 
 
 def _fused_score_select_exact(dtype: mx.Dtype, heads: int, head_dim: int) -> bool:
@@ -649,49 +661,52 @@ def decode_block_selection_masks_rows(
     need_blocks = (past_len + rows) // compress_ratio
     if not 0 < block_topk < min_blocks or max_blocks < need_blocks:
         return None
-    per_thread = _select_per_thread(need_blocks)
-    if per_thread is None:
-        return None
-    signature = ("mask_rows", heads, block_topk, compress_ratio, per_thread)
-    if signature in _DECODE_SELECT_FAILED:
-        return None
-    try:
-        kernel = _DECODE_SELECT_KERNELS.get("mask_rows")
-        if kernel is None:
-            kernel = live_rows.kernel(
-                row="int(threadgroup_position_in_grid.y)",
-                rows=live_rows.grid_rows(1),
-                name="omlx_qwen4_qsa_decode_select_mask_rows",
-                input_names=["head_scores", "divisor", "past_len"],
-                output_names=["masks"],
-                header=_DECODE_SELECT_HEADER,
-                source=_DECODE_SELECT_ROWS_PROLOGUE
-                + _DECODE_SELECT_RADIX_CORE
-                + _DECODE_SELECT_ROWS_MASK_EPILOGUE,
-                ensure_row_contiguous=True,
-            )
-            _DECODE_SELECT_KERNELS["mask_rows"] = kernel
-        past_array = mx.array([past_len], dtype=mx.int32)
-        result = kernel(
-            inputs=[head_scores, _select_divisor(head_dim), past_array],
-            template=[
-                ("H", heads),
-                ("K", block_topk),
-                ("R", compress_ratio),
-                ("PER", per_thread),
-            ],
-            grid=(_DECODE_SELECT_THREADS, rows, 1),
-            threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
-            output_shapes=[(rows, past_len + rows)],
-            output_dtypes=[mx.bool_],
-        )[0]
-        if signature not in _DECODE_SELECT_VALIDATED:
-            mx.eval(result)
-            _DECODE_SELECT_VALIDATED.add(signature)
-        return result
-    except Exception as error:
-        _DECODE_SELECT_FAILED[signature] = str(error)
-        return None
+    kernel = _DECODE_SELECT_KERNELS.get("mask_rows")
+    if kernel is None:
+        kernel = live_rows.kernel(
+            row="int(threadgroup_position_in_grid.y)",
+            rows=live_rows.grid_rows(1),
+            name="omlx_qwen4_qsa_decode_select_mask_rows",
+            input_names=["head_scores", "divisor", "past_len"],
+            output_names=["masks"],
+            header=_DECODE_SELECT_HEADER,
+            source=_DECODE_SELECT_ROWS_PROLOGUE
+            + _DECODE_SELECT_RADIX_CORE
+            + _DECODE_SELECT_ROWS_MASK_EPILOGUE,
+            ensure_row_contiguous=True,
+        )
+        _DECODE_SELECT_KERNELS["mask_rows"] = kernel
+    past_array = mx.array([past_len], dtype=mx.int32)
+    for tg in _DECODE_SELECT_TG_CANDIDATES:
+        per_thread = _select_per_thread_for_tg(need_blocks, tg)
+        if per_thread is None:
+            continue
+        signature = ("mask_rows", heads, block_topk, compress_ratio, tg, per_thread)
+        if signature in _DECODE_SELECT_FAILED:
+            continue
+        try:
+            result = kernel(
+                inputs=[head_scores, _select_divisor(head_dim), past_array],
+                template=[
+                    ("TG", tg),
+                    ("H", heads),
+                    ("K", block_topk),
+                    ("R", compress_ratio),
+                    ("PER", per_thread),
+                ],
+                grid=(tg, rows, 1),
+                threadgroup=(tg, 1, 1),
+                output_shapes=[(rows, past_len + rows)],
+                output_dtypes=[mx.bool_],
+            )[0]
+            if signature not in _DECODE_SELECT_VALIDATED:
+                mx.eval(result)
+                _DECODE_SELECT_VALIDATED.add(signature)
+            return result
+        except Exception as error:
+            _DECODE_SELECT_FAILED[signature] = str(error)
+            continue
+    return None
 
 
 def decode_block_selection_scores_masks(
@@ -731,66 +746,70 @@ def decode_block_selection_scores_masks(
     need_blocks = (past_len + rows) // compress_ratio
     if not 0 < block_topk < min_blocks or int(pooled_keys.shape[1]) < need_blocks:
         return None
-    per_thread = _select_per_thread(need_blocks)
-    if per_thread is None:
-        return None
     if not _fused_score_select_exact(index_queries.dtype, heads, head_dim):
         return None
-    signature = (
-        "scores_mask_rows",
-        index_queries.dtype,
-        heads,
-        head_dim,
-        block_topk,
-        compress_ratio,
-        per_thread,
-    )
-    if signature in _DECODE_SELECT_FAILED:
-        return None
-    try:
-        kernel = _DECODE_SELECT_KERNELS.get("scores_mask_rows")
-        if kernel is None:
-            kernel = live_rows.kernel(
-                row="int(threadgroup_position_in_grid.y)",
-                rows=live_rows.grid_rows(1),
-                name="omlx_qwen4_qsa_decode_score_select_masks",
-                input_names=["iq", "pk", "divisor", "past_len"],
-                output_names=["masks"],
-                header=_DECODE_SELECT_HEADER,
-                source=_DECODE_SELECT_SCORES_ROWS_PROLOGUE
-                + _DECODE_SELECT_RADIX_CORE
-                + _DECODE_SELECT_ROWS_MASK_EPILOGUE,
-                ensure_row_contiguous=True,
-            )
-            _DECODE_SELECT_KERNELS["scores_mask_rows"] = kernel
-        past_array = mx.array([past_len], dtype=mx.int32)
-        result = kernel(
-            inputs=[
-                index_queries,
-                pooled_keys[:, :need_blocks, :],
-                _select_divisor(head_dim),
-                past_array,
-            ],
-            template=[
-                ("T", index_queries.dtype),
-                ("H", heads),
-                ("D_IDX", head_dim),
-                ("K", block_topk),
-                ("R", compress_ratio),
-                ("PER", per_thread),
-            ],
-            grid=(_DECODE_SELECT_THREADS, rows, 1),
-            threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
-            output_shapes=[(rows, past_len + rows)],
-            output_dtypes=[mx.bool_],
-        )[0]
-        if signature not in _DECODE_SELECT_VALIDATED:
-            mx.eval(result)
-            _DECODE_SELECT_VALIDATED.add(signature)
-        return result
-    except Exception as error:
-        _DECODE_SELECT_FAILED[signature] = str(error)
-        return None
+    kernel = _DECODE_SELECT_KERNELS.get("scores_mask_rows")
+    if kernel is None:
+        kernel = live_rows.kernel(
+            row="int(threadgroup_position_in_grid.y)",
+            rows=live_rows.grid_rows(1),
+            name="omlx_qwen4_qsa_decode_score_select_masks",
+            input_names=["iq", "pk", "divisor", "past_len"],
+            output_names=["masks"],
+            header=_DECODE_SELECT_HEADER,
+            source=_DECODE_SELECT_SCORES_ROWS_PROLOGUE
+            + _DECODE_SELECT_RADIX_CORE
+            + _DECODE_SELECT_ROWS_MASK_EPILOGUE,
+            ensure_row_contiguous=True,
+        )
+        _DECODE_SELECT_KERNELS["scores_mask_rows"] = kernel
+    past_array = mx.array([past_len], dtype=mx.int32)
+    for tg in _DECODE_SELECT_TG_CANDIDATES:
+        per_thread = _select_per_thread_for_tg(need_blocks, tg)
+        if per_thread is None:
+            continue
+        signature = (
+            "scores_mask_rows",
+            index_queries.dtype,
+            heads,
+            head_dim,
+            block_topk,
+            compress_ratio,
+            tg,
+            per_thread,
+        )
+        if signature in _DECODE_SELECT_FAILED:
+            continue
+        try:
+            result = kernel(
+                inputs=[
+                    index_queries,
+                    pooled_keys[:, :need_blocks, :],
+                    _select_divisor(head_dim),
+                    past_array,
+                ],
+                template=[
+                    ("TG", tg),
+                    ("T", index_queries.dtype),
+                    ("H", heads),
+                    ("D_IDX", head_dim),
+                    ("K", block_topk),
+                    ("R", compress_ratio),
+                    ("PER", per_thread),
+                ],
+                grid=(tg, rows, 1),
+                threadgroup=(tg, 1, 1),
+                output_shapes=[(rows, past_len + rows)],
+                output_dtypes=[mx.bool_],
+            )[0]
+            if signature not in _DECODE_SELECT_VALIDATED:
+                mx.eval(result)
+                _DECODE_SELECT_VALIDATED.add(signature)
+            return result
+        except Exception as error:
+            _DECODE_SELECT_FAILED[signature] = str(error)
+            continue
+    return None
 
 
 # One masked decode row's SDPA on the official arm. MLX runs its two-pass

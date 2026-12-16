@@ -19,6 +19,7 @@ _FAILED: dict[tuple, str] = {}
 _VALIDATED: set[tuple] = set()
 
 _SELECT_THREADS = 1024
+_SELECT_TG_CANDIDATES = (1024, 512, 256, 128)
 # 128 keys per thread: 524,288 tokens; the tie and hit counts fill 16 KB of
 # threadgroup memory.
 _SELECT_MAX_PER_THREAD = 128
@@ -83,7 +84,6 @@ inline uint qsa_rows_order_key(float score) {
 """
 
 _SELECT_SOURCE = r"""
-    constexpr uint TG = 1024;
     const uint row = threadgroup_position_in_grid.y;
     const uint stride = uint(head_scores_shape[1]);
     const uint key_tokens = uint(past[0]) + row + 1;
@@ -119,8 +119,8 @@ _SELECT_SOURCE = r"""
     uint remaining = K;
     for (uint pass = 0; pass < 4; ++pass) {
         const uint shift = 24 - 8 * pass;
-        if (tid < 256) {
-            atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        for (uint b = tid; b < 256u; b += TG) {
+            atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = 0; j < PER; ++j) {
@@ -187,7 +187,7 @@ _SELECT_SOURCE = r"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint carry = 0;
         for (uint j = 0; j < PER; ++j) {
-            const uint v = sg_counts[j][lane];
+            const uint v = lane < (TG / 32u) ? sg_counts[j][lane] : 0u;
             const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
             const uint tie = (ties[j >> 5] >> (j & 31u)) & 1u;
             const uint rank = carry + before + simd_prefix_exclusive_sum(tie);
@@ -210,7 +210,7 @@ _SELECT_SOURCE = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint carry = 0;
     for (uint j = 0; j < PER; ++j) {
-        const uint v = sg_counts[j][lane];
+        const uint v = lane < (TG / 32u) ? sg_counts[j][lane] : 0u;
         const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
         const uint hit = (hits[j >> 5] >> (j & 31u)) & 1u;
         const uint rank = carry + before + simd_prefix_exclusive_sum(hit);
@@ -670,12 +670,14 @@ def _select_plan(
         or blocks < 1
     ):
         return None
-    per_thread = 1
-    while per_thread * _SELECT_THREADS < blocks:
-        per_thread *= 2
-    if per_thread > _SELECT_MAX_PER_THREAD:
-        return None
-    return per_thread
+    plans = []
+    for tg in _SELECT_TG_CANDIDATES:
+        pt = 1
+        while pt * tg < blocks:
+            pt *= 2
+        if pt <= _SELECT_MAX_PER_THREAD and pt * (tg // 32) <= 4096:
+            plans.append((tg, pt))
+    return tuple(plans) if plans else None
 
 
 # One partition count for every row keeps a row's arithmetic independent of its
@@ -694,7 +696,7 @@ def _past(past_len: int) -> mx.array:
     return mx.array([past_len], dtype=mx.int32)
 
 
-def _select(kernels, index_queries, pooled_keys, past, ratio, block_topk, per_thread):
+def _select(kernels, index_queries, pooled_keys, past, ratio, block_topk, tg, per_thread):
     _, index_heads, rows, index_dim = index_queries.shape
     blocks = pooled_keys.shape[1]
     vectors = rows * index_heads
@@ -712,13 +714,14 @@ def _select(kernels, index_queries, pooled_keys, past, ratio, block_topk, per_th
     return kernels["select"](
         inputs=[head_scores, _scalar(math.sqrt(index_dim)), past],
         template=[
+            ("TG", tg),
             ("H", index_heads),
             ("K", block_topk),
             ("R", ratio),
             ("PER", per_thread),
         ],
-        grid=(_SELECT_THREADS, rows, 1),
-        threadgroup=(_SELECT_THREADS, 1, 1),
+        grid=(tg, rows, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[(rows, block_topk * ratio + ratio - 1)],
         output_dtypes=[mx.int32],
     )[0]
@@ -821,10 +824,10 @@ def qsa_turboquant_attention(
             or compress_ratio <= 0
         ):
             return None
-        per_thread = 0
+        plans = ((0, 0),)
         index_shape = ()
     else:
-        plan = _select_plan(
+        plans = _select_plan(
             queries,
             index_queries,
             pooled_keys,
@@ -834,83 +837,90 @@ def qsa_turboquant_attention(
             compress_ratio,
             block_topk,
         )
-        if plan is None:
+        if plans is None:
             return None
-        per_thread = plan
         index_shape = (index_queries.shape[1], index_queries.shape[3])
     sdpa_blocks = _TQ_PARTITIONS
-    signature = (
-        "tq",
-        dtype,
-        rows,
-        query_heads,
-        kv_heads,
-        head_dim,
-        k_bits,
-        v_bits,
-        index_shape,
-        compress_ratio,
-        block_topk,
-        per_thread,
-        dense,
-    )
 
-    def build():
-        kernels = _kernels()
-        past = _past(past_len)
-        tokens = (
-            _dense_tokens()
-            if dense
-            else _select(
-                kernels,
-                index_queries,
-                pooled_keys,
-                past,
-                compress_ratio,
-                block_topk,
-                per_thread,
+    for tg, per_thread in plans:
+        signature = (
+            "tq",
+            dtype,
+            rows,
+            query_heads,
+            kv_heads,
+            head_dim,
+            k_bits,
+            v_bits,
+            index_shape,
+            compress_ratio,
+            block_topk,
+            tg,
+            per_thread,
+            dense,
+        )
+        if signature in _FAILED:
+            continue
+
+        def build(tg=tg, per_thread=per_thread):
+            kernels = _kernels()
+            past = _past(past_len)
+            tokens = (
+                _dense_tokens()
+                if dense
+                else _select(
+                    kernels,
+                    index_queries,
+                    pooled_keys,
+                    past,
+                    compress_ratio,
+                    block_topk,
+                    tg,
+                    per_thread,
+                )
             )
-        )
-        partials, sums, maxs = kernels["tq_pass1"](
-            inputs=[
-                queries,
-                k_signs.astype(mx.float32),
-                packed,
-                key_codec.codebook.astype(mx.float32),
-                value_codec.codebook.astype(mx.float32),
-                tokens,
-                past,
-                _scalar(scale),
-            ],
-            template=[
-                ("T", dtype),
-                ("D", head_dim),
-                ("KBITS", k_bits),
-                ("VBITS", v_bits),
-                ("BLOCKS", sdpa_blocks),
-                ("K", block_topk),
-                ("R", compress_ratio),
-                ("DENSE", dense),
-            ],
-            grid=(32 * kv_heads, (query_heads // kv_heads) * rows, sdpa_blocks),
-            threadgroup=(32, query_heads // kv_heads, 1),
-            output_shapes=[
-                (rows * query_heads, sdpa_blocks, head_dim),
-                (rows * query_heads, sdpa_blocks),
-                (rows * query_heads, sdpa_blocks),
-            ],
-            output_dtypes=[mx.float32, mx.float32, mx.float32],
-        )
-        return kernels["tq_pass2"](
-            inputs=[partials, sums, maxs, v_signs.astype(mx.float32)],
-            template=[("T", dtype), ("D", head_dim), ("BLOCKS", sdpa_blocks)],
-            grid=(rows * query_heads * 1024, 1, 1),
-            threadgroup=(1024, 1, 1),
-            output_shapes=[(rows, query_heads, head_dim)],
-            output_dtypes=[dtype],
-        )[0]
-
-    return _run(signature, build)
+            partials, sums, maxs = kernels["tq_pass1"](
+                inputs=[
+                    queries,
+                    k_signs.astype(mx.float32),
+                    packed,
+                    key_codec.codebook.astype(mx.float32),
+                    value_codec.codebook.astype(mx.float32),
+                    tokens,
+                    past,
+                    _scalar(scale),
+                ],
+                template=[
+                    ("T", dtype),
+                    ("D", head_dim),
+                    ("KBITS", k_bits),
+                    ("VBITS", v_bits),
+                    ("BLOCKS", sdpa_blocks),
+                    ("K", block_topk),
+                    ("R", compress_ratio),
+                    ("DENSE", dense),
+                ],
+                grid=(32 * kv_heads, (query_heads // kv_heads) * rows, sdpa_blocks),
+                threadgroup=(32, query_heads // kv_heads, 1),
+                output_shapes=[
+                    (rows * query_heads, sdpa_blocks, head_dim),
+                    (rows * query_heads, sdpa_blocks),
+                    (rows * query_heads, sdpa_blocks),
+                ],
+                output_dtypes=[mx.float32, mx.float32, mx.float32],
+            )
+            return kernels["tq_pass2"](
+                inputs=[partials, sums, maxs, v_signs.astype(mx.float32)],
+                template=[("T", dtype), ("D", head_dim), ("BLOCKS", sdpa_blocks)],
+                grid=(rows * query_heads * 1024, 1, 1),
+                threadgroup=(1024, 1, 1),
+                output_shapes=[(rows, query_heads, head_dim)],
+                output_dtypes=[dtype],
+            )[0]
+        out = _run(signature, build)
+        if out is not None:
+            return out
+    return None
 
 
 def turboquant_pack(keys: mx.array, values: mx.array, key_codec, value_codec):

@@ -501,6 +501,16 @@ class BatchedEngine(BaseEngine):
         except Exception:
             logger.debug("Qwen MoE router patch not applied", exc_info=True)
 
+        # Gemma 4 MoE (26B-A4B): fused top-k routing and weighted combine for
+        # text-only checkpoints loaded through BatchedEngine.
+        if self.model_type == "gemma4":
+            try:
+                from ..patches.gemma4_moe_decode import apply_gemma4_moe_decode_patch
+
+                apply_gemma4_moe_decode_patch()
+            except Exception:
+                logger.debug("Gemma 4 MoE decode patch not applied", exc_info=True)
+
         # TurboQuant KV cache: patch attention and set kv_bits on scheduler
         if self._model_settings is not None:
             tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)
