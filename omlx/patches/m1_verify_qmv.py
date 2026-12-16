@@ -53,7 +53,7 @@ _MIN_N = 1024
 def enabled() -> bool:
     from omlx.utils.hardware import get_apple_gpu_generation
 
-    on = get_apple_gpu_generation() == 13
+    on = get_apple_gpu_generation() in (13, 14)
     if on:
         logger.info(
             "M1 verify qmv enabled (4-bit rows 2..4, 5-bit rows 2..3, 6/8-bit rows 3..4)"

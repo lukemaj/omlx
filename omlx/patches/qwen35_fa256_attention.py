@@ -128,7 +128,7 @@ def _calibration_dtype():
     are fp16, so calibrating in bf16 would halve every dispatch's budget."""
     from omlx.utils.hardware import get_apple_gpu_generation
 
-    return mx.float16 if get_apple_gpu_generation() == 13 else mx.bfloat16
+    return mx.float16 if get_apple_gpu_generation() in (13, 14) else mx.bfloat16
 
 
 def _auto_dispatch_budget(kernel, q_block: int, k_block: int) -> int:
@@ -189,7 +189,7 @@ def _auto_dispatch_budget(kernel, q_block: int, k_block: int) -> int:
 def _m1_sdpa_enabled() -> bool:
     from omlx.utils.hardware import get_apple_gpu_generation
 
-    return get_apple_gpu_generation() == 13
+    return get_apple_gpu_generation() in (13, 14)
 
 
 def _m1_query_rows(q_heads: int, q_len: int, kv_len: int) -> int:
