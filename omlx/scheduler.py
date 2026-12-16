@@ -11296,7 +11296,7 @@ class Scheduler:
                             "cache_type": cache_type_name,
                         }
                         if (
-                            cache_type_name == "QSATurboQuantKVCache"
+                            class_name == "QSATurboQuantKVCache"
                             and getattr(layer_cache, "packed", None) is not None
                             and getattr(layer_cache, "_index_keys", None) is not None
                             and getattr(layer_cache, "_index_position_ids", None) is not None
@@ -13273,7 +13273,7 @@ class Scheduler:
         for layer in cache_to_store:
             if not isinstance(layer, dict):
                 return False
-            ctype = str(layer.get("cache_type") or layer.get("class_name") or "")
+            ctype = str(layer.get("class_name") or layer.get("cache_type") or "")
             if ctype not in cls._LIVE_SESSION_SUPPORTED_TYPES:
                 return False
             state = layer.get("state")
@@ -13382,12 +13382,13 @@ class Scheduler:
         layers: list[Any] = []
         for layer in cache_to_store:
             ctype = str(layer.get("cache_type") or layer.get("class_name") or "")
+            cname = str(layer.get("class_name") or ctype)
             state = layer.get("state")
             meta_state = layer.get("meta_state")
-            handler = CacheTypeRegistry.get_handler_by_class_name(ctype)
+            handler = CacheTypeRegistry.get_handler_by_class_name(cname) or CacheTypeRegistry.get_handler_by_class_name(ctype)
             if handler is None:
                 return None
-            if ctype == "QSATurboQuantKVCache":
+            if cname == "QSATurboQuantKVCache" or ctype == "QSATurboQuantKVCache":
                 backing = layer.get("_live_backing")
                 obj = None
                 if (
@@ -13452,7 +13453,7 @@ class Scheduler:
                         position_ids[:, :, :token_count],
                     )
                     obj = handler.deserialize_state(trimmed, meta_state)
-            elif ctype == "QSAKVCache":
+            elif cname == "QSAKVCache" or ctype == "QSAKVCache":
                 keys, values, index_keys, position_ids = state
                 if int(keys.shape[2]) < token_count:
                     return None
