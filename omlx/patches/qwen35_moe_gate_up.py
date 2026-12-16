@@ -71,6 +71,7 @@ _FAMILY_TOKENS = (
     "hy_v3",
     "muse_spark",
     "flint",
+    "gemma4",
 )
 
 
