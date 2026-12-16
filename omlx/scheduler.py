@@ -2840,10 +2840,17 @@ class Scheduler:
         # must steer the user to that knob instead of "close other apps".
         self._memory_guard_tier: str = "balanced"
         self._prefill_memory_guard: bool = False  # set by ProcessMemoryEnforcer
+        # Single-slot live-session GPU KV handoff for consecutive agent turns.
+        # Retains the last finished turn's already-evaluated GPU boundary state
+        # so the next turn skips SSD prefetch and block reconstruction while
+        # dropping immediately on mismatch, memory pressure, unload, or idle TTL.
+        self._live_session_kv_lock = threading.Lock()
+        self._live_session_kv: dict[str, Any] | None = None
+        self._live_session_kv_timer: threading.Timer | None = None
         # Set to True by ProcessMemoryEnforcer when phys_footprint crosses
         # soft_threshold. Schedulers stop admitting new prefills while this is
         # set; in-flight requests proceed.
-        self._admission_paused: bool = False
+        self._admission_paused_flag: bool = False
         # Adaptive prefill throttle params, propagated from enforcer.
         # Until set, _adaptive_chunk_size is a no-op (returns requested as-is).
         self._prefill_headroom_safety: float = self._PREFILL_HEADROOM_SAFETY
@@ -6922,6 +6929,7 @@ class Scheduler:
         Returns:
             ``max(active, phys_footprint)`` after reclaim.
         """
+        self._clear_live_session_kv("reclaim_headroom")
         Scheduler._clear_cache(self)
         return self._current_usage_bytes()
 
@@ -11626,6 +11634,10 @@ class Scheduler:
         self._ssd_prefetches[rid] = None
         if self._model_has_unreconstructible_cache():
             return False
+        if not getattr(request, "bypass_prefix_cache", False):
+            if self._live_session_matches(request):
+                return False
+            self._clear_live_session_kv("prefix_mismatch")
         files = prefix_cache.ssd_prefetch_candidates(
             request.prompt_token_ids,
             extra_keys=request.vlm_extra_keys_for_cache,
@@ -11945,6 +11957,37 @@ class Scheduler:
             minimum_prefix = 0
 
         prefix_cache = self._prefix_cache_for(request)
+        if (
+            prefix_cache is not None
+            and not self._model_has_unreconstructible_cache()
+            and not getattr(request, "bypass_prefix_cache", False)
+            and self._try_restore_from_live_session(request, minimum_prefix)
+        ):
+            if not _request_count(request, "memory_requeues"):
+                request.pending_prefix_cache_tokens = request.cached_tokens
+            try:
+                from .patches.mlx_lm_mtp import prompt_priming
+
+                prompt_priming.prepare_prefix_context(
+                    self.model,
+                    request_id=request.request_id,
+                    prompt_tokens=request.prompt_token_ids,
+                    cached_tokens=request.cached_tokens,
+                    prefix_cache=prefix_cache,
+                    extra_keys=request.vlm_extra_keys_for_cache,
+                    extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
+                    extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "MTP prefix-history preparation failed closed for %s: %s",
+                    request.request_id,
+                    exc,
+                )
+            self._log_prefix_divergence(request)
+            self._prefix_cache_prepared.add(request.request_id)
+            return
+
         if prefix_cache is not None and not self._model_has_unreconstructible_cache():
             if request.block_table is not None:
                 prefix_cache.release_cache(request.request_id)
@@ -13172,6 +13215,273 @@ class Scheduler:
         self._pending_abort_ids.discard(request.request_id)
         self._do_abort_request(request.request_id)
 
+    _LIVE_SESSION_KV_MIN_TOKENS = 4096
+    _LIVE_SESSION_KV_IDLE_TTL_S = 120.0
+    _LIVE_SESSION_SUPPORTED_TYPES = frozenset(
+        {
+            "QSATurboQuantKVCache",
+            "QSAKVCache",
+            "ArraysCache",
+            "SizedArraysCache",
+            "KVCache",
+        }
+    )
+
+    @property
+    def _admission_paused(self) -> bool:
+        return getattr(self, "_admission_paused_flag", False)
+
+    @_admission_paused.setter
+    def _admission_paused(self, value: bool) -> None:
+        was = getattr(self, "_admission_paused_flag", False)
+        self._admission_paused_flag = bool(value)
+        if value and not was:
+            if self._clear_live_session_kv("soft_pressure"):
+                self._pending_reclaim_request = True
+
+    def _clear_live_session_kv(self, reason: str = "") -> bool:
+        lock = getattr(self, "_live_session_kv_lock", None)
+        if lock is None:
+            return False
+        with lock:
+            had = self._live_session_kv is not None
+            self._live_session_kv = None
+            timer = self._live_session_kv_timer
+            self._live_session_kv_timer = None
+        if timer is not None:
+            with suppress(Exception):
+                timer.cancel()
+        if had and reason:
+            logger.debug("Cleared live-session GPU KV slot (reason=%s)", reason)
+        return had
+
+    def _expire_live_session_kv(self) -> None:
+        if self._clear_live_session_kv("idle_ttl"):
+            self._pending_reclaim_request = True
+
+    @classmethod
+    def _can_retain_live_session_cache(cls, cache_to_store: Any) -> bool:
+        if not isinstance(cache_to_store, list) or not cache_to_store:
+            return False
+        for layer in cache_to_store:
+            if not isinstance(layer, dict):
+                return False
+            ctype = str(layer.get("cache_type") or layer.get("class_name") or "")
+            if ctype not in cls._LIVE_SESSION_SUPPORTED_TYPES:
+                return False
+            state = layer.get("state")
+            if not state:
+                return False
+        return True
+
+    def _retain_live_session_kv(
+        self,
+        request_id: str,
+        request: Request,
+        token_sequence: list[int],
+        cache_to_store: list[dict[str, Any]],
+        store_future: Any,
+        *,
+        finishing_count: int = 1,
+    ) -> None:
+        if (
+            self.block_aware_cache is None
+            or len(token_sequence) < self._LIVE_SESSION_KV_MIN_TOKENS
+            or self._admission_paused
+            or self._pending_pressure_clear
+            or self._model_has_unreconstructible_cache()
+            or len(self.running) > finishing_count
+            or bool(self.prefilling)
+            or not self._can_retain_live_session_cache(cache_to_store)
+        ):
+            self._clear_live_session_kv("retain_guard")
+            return
+        if self._memory_limit_bytes > 0:
+            try:
+                if self._current_usage_bytes() >= int(self._memory_limit_bytes * 0.85):
+                    self._clear_live_session_kv("retain_headroom")
+                    return
+            except Exception:
+                pass
+        try:
+            tokens_arr = array("i", token_sequence)
+        except (OverflowError, TypeError, ValueError):
+            self._clear_live_session_kv("token_array_error")
+            return
+        slot = {
+            "request_id": request_id,
+            "tokens": tokens_arr,
+            "num_tokens": len(token_sequence),
+            "cache_keys": _cache_keys(request),
+            "cache_to_store": cache_to_store,
+            "store_future": store_future,
+            "stored_at": time.monotonic(),
+        }
+        timer = threading.Timer(
+            self._LIVE_SESSION_KV_IDLE_TTL_S, self._expire_live_session_kv
+        )
+        timer.daemon = True
+        with self._live_session_kv_lock:
+            old_timer = self._live_session_kv_timer
+            self._live_session_kv = slot
+            self._live_session_kv_timer = timer
+        if old_timer is not None:
+            with suppress(Exception):
+                old_timer.cancel()
+        timer.start()
+
+    def _live_session_matches(self, request: Request) -> bool:
+        lock = getattr(self, "_live_session_kv_lock", None)
+        if lock is None:
+            return False
+        with lock:
+            slot = self._live_session_kv
+        if slot is None:
+            return False
+        if self._admission_paused or self._pending_pressure_clear:
+            self._clear_live_session_kv("pressure_check")
+            return False
+        if (time.monotonic() - slot["stored_at"]) >= self._LIVE_SESSION_KV_IDLE_TTL_S:
+            self._clear_live_session_kv("idle_ttl_check")
+            return False
+        prompt = request.prompt_token_ids or []
+        n = slot["num_tokens"]
+        # Strictly greater so we always have >= 1 suffix token (avoids N->N-1
+        # trim on stateful GDN ArraysCache layers).
+        if len(prompt) <= n:
+            return False
+        if (
+            self._common_key_prefix_len(n, _cache_keys(request), slot["cache_keys"])
+            < n
+        ):
+            return False
+        return self._common_prefix_len(prompt[:n], slot["tokens"]) == n
+
+    def _reconstruct_live_session_layers(
+        self, cache_to_store: list[dict[str, Any]], token_count: int
+    ) -> list[Any] | None:
+        if not HAS_CACHE_TYPE_HANDLERS or CacheTypeRegistry is None:
+            return None
+        layers: list[Any] = []
+        for layer in cache_to_store:
+            ctype = str(layer.get("cache_type") or layer.get("class_name") or "")
+            state = layer.get("state")
+            meta_state = layer.get("meta_state")
+            handler = CacheTypeRegistry.get_handler_by_class_name(ctype)
+            if handler is None:
+                return None
+            if ctype == "QSATurboQuantKVCache":
+                packed, index_keys, position_ids = state
+                if int(packed.shape[2]) < token_count:
+                    return None
+                trimmed = (
+                    packed[:, :, :token_count, :],
+                    index_keys[:, :token_count, :],
+                    position_ids[:, :, :token_count],
+                )
+                obj = handler.deserialize_state(trimmed, meta_state)
+            elif ctype == "QSAKVCache":
+                keys, values, index_keys, position_ids = state
+                if int(keys.shape[2]) < token_count:
+                    return None
+                trimmed = (
+                    keys[:, :, :token_count, :],
+                    values[:, :, :token_count, :],
+                    index_keys[:, :token_count, :],
+                    position_ids[:, :, :token_count],
+                )
+                obj = handler.deserialize_state(trimmed, meta_state)
+            elif ctype in ("ArraysCache", "SizedArraysCache"):
+                obj = handler.reconstruct_cache(
+                    {"states": list(state)},
+                    meta_state=meta_state,
+                    token_count=token_count,
+                )
+            elif ctype == "KVCache":
+                keys, values = state
+                if int(keys.shape[2]) < token_count:
+                    return None
+                obj = handler.reconstruct_cache(
+                    {
+                        "keys": keys[:, :, :token_count, :],
+                        "values": values[:, :, :token_count, :],
+                        "offset": token_count,
+                    },
+                    meta_state=meta_state,
+                )
+            else:
+                return None
+            if obj is None:
+                return None
+            layers.append(obj)
+        return layers
+
+    def _try_restore_from_live_session(
+        self, request: Request, minimum_prefix: int
+    ) -> bool:
+        t0 = time.perf_counter()
+        if not self._live_session_matches(request):
+            self._clear_live_session_kv("prefix_mismatch")
+            return False
+        with self._live_session_kv_lock:
+            slot = self._live_session_kv
+            self._live_session_kv = None
+            timer = self._live_session_kv_timer
+            self._live_session_kv_timer = None
+        if timer is not None:
+            with suppress(Exception):
+                timer.cancel()
+        if slot is None:
+            return False
+        n = slot["num_tokens"]
+        if n < minimum_prefix:
+            return False
+        store_future = slot.get("store_future")
+        if store_future is not None and not store_future.done():
+            try:
+                store_future.result(timeout=0.5)
+            except Exception:
+                return False
+        lookup_ms = (time.perf_counter() - t0) * 1000.0
+        t1 = time.perf_counter()
+        try:
+            reconstructed = self._reconstruct_live_session_layers(
+                slot["cache_to_store"], n
+            )
+        except Exception as exc:
+            logger.debug(
+                "Live-session GPU KV restore failed for %s, falling back to paged cache: %s",
+                request.request_id,
+                exc,
+            )
+            return False
+        if not reconstructed:
+            return False
+        restore_cache = getattr(self.model, "restore_cache", None)
+        if restore_cache is not None:
+            reconstructed = restore_cache(reconstructed)
+        reconstruct_ms = (time.perf_counter() - t1) * 1000.0
+        if request.block_table is not None:
+            prefix_cache = self._prefix_cache_for(request)
+            if prefix_cache is not None:
+                prefix_cache.release_cache(request.request_id)
+            request.block_table = None
+        request.prompt_cache = reconstructed
+        request.cached_tokens = n
+        request.shared_prefix_blocks = n // max(1, self.config.paged_cache_block_size)
+        request.remaining_tokens = request.prompt_token_ids[n:]
+        logger.info(
+            "Prefix cache restore for %s: source=live_session cached=%d "
+            "suffix=%d blocks=%d lookup=%.3fms reconstruct=%.3fms",
+            request.request_id,
+            request.cached_tokens,
+            len(request.remaining_tokens),
+            request.shared_prefix_blocks,
+            lookup_ms,
+            reconstruct_ms,
+        )
+        return True
+
     def request_idle_reclaim(self) -> None:
         """Enqueue a between-turn Metal reclaim (thread-safe, no Metal touch).
 
@@ -13198,6 +13508,7 @@ class Scheduler:
         ``has_work`` reports True while this is pending so an otherwise-idle
         engine keeps stepping until the clear fires.
         """
+        self._clear_live_session_kv("hard_pressure")
         self._pending_pressure_clear = True
 
     def request_memory_requeue(self) -> int:
@@ -15834,6 +16145,14 @@ class Scheduler:
                                         ),
                                     )
                                 )
+                                self._retain_live_session_kv(
+                                    request_id,
+                                    request,
+                                    token_sequence_to_store,
+                                    cache_to_store,
+                                    store_future,
+                                    finishing_count=len(finished_ids),
+                                )
                             else:
                                 # Executor unavailable — synchronous fallback.
                                 self._async_store_cache_worker(
@@ -17332,6 +17651,7 @@ class Scheduler:
         paged SSD cache files are NOT cleared to allow reuse on reload.
         """
         teardown = getattr(self, "_engine_teardown", None)
+        self._clear_live_session_kv("shutdown")
         _mtp_priming.clear_owned(getattr(self, "model", None))
         logger.info("Scheduler shutdown initiated...")
         with suppress(Exception):
