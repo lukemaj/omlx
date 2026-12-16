@@ -9866,6 +9866,7 @@ class Scheduler:
                 # Completion supplies a full cache. KV comes from paged
                 # blocks; serializing it here duplicates the entire prefix.
                 layer["state"] = ()
+                layer.pop("_live_backing", None)
                 continue
             if class_name != "CacheList":
                 continue
@@ -11288,14 +11289,29 @@ class Scheduler:
                                 )
                                 return [], None  # Return empty - cache is corrupted
 
-                        extracted.append(
-                            {
-                                "state": tuple(state),
-                                "meta_state": meta,
-                                "class_name": class_name,
-                                "cache_type": cache_type_name,
-                            }
-                        )
+                        entry = {
+                            "state": tuple(state),
+                            "meta_state": meta,
+                            "class_name": class_name,
+                            "cache_type": cache_type_name,
+                        }
+                        if (
+                            cache_type_name == "QSATurboQuantKVCache"
+                            and getattr(layer_cache, "packed", None) is not None
+                            and getattr(layer_cache, "_index_keys", None) is not None
+                            and getattr(layer_cache, "_index_position_ids", None) is not None
+                        ):
+                            entry["_live_backing"] = (
+                                layer_cache.packed,
+                                layer_cache._index_keys,
+                                layer_cache._index_position_ids,
+                                getattr(layer_cache, "_pooled_index_keys", None),
+                                int(getattr(layer_cache, "_pooled_index_offset", 0) or 0),
+                                getattr(layer_cache, "_pooled_index_ratio", None),
+                                getattr(layer_cache, "_pooled_index_tag", None),
+                                bool(getattr(layer_cache, "_index_capacity_managed", False)),
+                            )
+                        extracted.append(entry)
                     else:
                         # Unexpected state format (e.g. a non-tuple scalar).
                         logger.debug(
@@ -13299,6 +13315,16 @@ class Scheduler:
         except (OverflowError, TypeError, ValueError):
             self._clear_live_session_kv("token_array_error")
             return
+        backing_eval = []
+        for layer in cache_to_store:
+            bk = layer.get("_live_backing")
+            if bk is not None:
+                for arr in bk[:4]:
+                    if arr is not None:
+                        backing_eval.append(arr)
+        if backing_eval:
+            with mx.stream(self._stream):
+                mx.eval(*backing_eval)
         slot = {
             "request_id": request_id,
             "tokens": tokens_arr,
@@ -13362,15 +13388,70 @@ class Scheduler:
             if handler is None:
                 return None
             if ctype == "QSATurboQuantKVCache":
-                packed, index_keys, position_ids = state
-                if int(packed.shape[2]) < token_count:
-                    return None
-                trimmed = (
-                    packed[:, :, :token_count, :],
-                    index_keys[:, :token_count, :],
-                    position_ids[:, :, :token_count],
-                )
-                obj = handler.deserialize_state(trimmed, meta_state)
+                backing = layer.get("_live_backing")
+                obj = None
+                if (
+                    backing is not None
+                    and isinstance(meta_state, (list, tuple))
+                    and len(meta_state) == 5
+                ):
+                    (
+                        packed_buf,
+                        idx_keys_buf,
+                        idx_pos_buf,
+                        pooled_buf,
+                        pooled_off,
+                        pooled_ratio,
+                        pooled_tag,
+                        idx_managed,
+                    ) = backing
+                    if (
+                        int(packed_buf.shape[2]) >= token_count
+                        and int(idx_keys_buf.shape[1]) >= token_count
+                        and int(idx_pos_buf.shape[-1]) >= token_count
+                    ):
+                        from .patches.mlx_vlm_qwen4_exp_compat import (
+                            apply_mlx_vlm_qwen4_exp_compat_patch,
+                        )
+
+                        apply_mlx_vlm_qwen4_exp_compat_patch()
+                        from mlx_vlm.models.qwen4_exp.language import (
+                            QSATurboQuantKVCache,
+                        )
+
+                        _, bits, seed, head_dim, dtype_name = meta_state
+                        if dtype_name in ("bfloat16", "float16", "float32"):
+                            cand = QSATurboQuantKVCache(float(bits), int(seed))
+                            cand.build_codecs(int(head_dim), getattr(mx, dtype_name))
+                            if cand.row_words[2] == int(packed_buf.shape[3]):
+                                cand.packed = packed_buf
+                                cand.offset = token_count
+                                cand._index_keys = idx_keys_buf
+                                cand._index_position_ids = idx_pos_buf
+                                cand._index_offset = token_count
+                                cand._index_capacity_managed = idx_managed
+                                if (
+                                    pooled_buf is not None
+                                    and isinstance(pooled_ratio, int)
+                                    and pooled_ratio > 0
+                                    and pooled_off >= token_count // pooled_ratio
+                                    and int(pooled_buf.shape[1]) >= token_count // pooled_ratio
+                                ):
+                                    cand._pooled_index_keys = pooled_buf
+                                    cand._pooled_index_offset = token_count // pooled_ratio
+                                    cand._pooled_index_ratio = pooled_ratio
+                                    cand._pooled_index_tag = pooled_tag
+                                obj = cand
+                if obj is None:
+                    packed, index_keys, position_ids = state
+                    if int(packed.shape[2]) < token_count:
+                        return None
+                    trimmed = (
+                        packed[:, :, :token_count, :],
+                        index_keys[:, :token_count, :],
+                        position_ids[:, :, :token_count],
+                    )
+                    obj = handler.deserialize_state(trimmed, meta_state)
             elif ctype == "QSAKVCache":
                 keys, values, index_keys, position_ids = state
                 if int(keys.shape[2]) < token_count:

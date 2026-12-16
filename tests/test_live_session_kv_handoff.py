@@ -159,3 +159,48 @@ def test_live_session_evicts_on_mismatch_pressure_and_shutdown():
     s._expire_live_session_kv()
     assert s._live_session_kv is None
     assert s._pending_reclaim_request is True
+
+
+def test_live_session_preserves_qsa_spare_capacity_and_pooled_indexer():
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp.language import QSATurboQuantKVCache
+
+    s = _make_stub_scheduler()
+    s._stream = mx.default_stream(mx.default_device())
+    prefix = list(range(4200))
+
+    tq = QSATurboQuantKVCache(4.0, 42)
+    k = mx.random.normal((1, 2, 4250, 256)).astype(mx.float16)
+    v = mx.random.normal((1, 2, 4250, 256)).astype(mx.float16)
+    tq.update_and_fetch(k, v)
+    ik = mx.random.normal((1, 4250, 128)).astype(mx.float16)
+    pos = mx.arange(4250, dtype=mx.int32)[None, :]
+    tq.update_indexer(ik, pos)
+    # Simulate populated pooled indexer keys (compress_ratio=4 -> 1062 blocks)
+    pooled = mx.random.normal((1, 2048, 128)).astype(mx.float16)
+    tq._pooled_index_keys = pooled
+    tq._pooled_index_offset = 4250 // 4
+    tq._pooled_index_ratio = 4
+    tq._pooled_index_tag = "tag1"
+    mx.eval(tq.packed, tq._index_keys, tq._index_position_ids, pooled)
+
+    extracted, _ = s._extract_cache_states([tq])
+    assert "_live_backing" in extracted[0]
+
+    done_fut = concurrent.futures.Future()
+    done_fut.set_result(None)
+    r1 = _make_req("r1", prefix)
+    s._retain_live_session_kv("r1", r1, prefix, extracted, done_fut, finishing_count=1)
+
+    r2 = _make_req("r2", prefix + [1, 2, 3, 4])
+    assert s._try_restore_from_live_session(r2, minimum_prefix=0) is True
+    restored = r2.prompt_cache[0]
+    assert restored.offset == 4200
+    assert int(restored.packed.shape[2]) >= 8192
+    assert restored.prefill_capacity_bytes(4204) == 0
+    assert restored._index_offset == 4200
+    assert restored._index_capacity_managed is True
+    assert int(restored._index_keys.shape[1]) >= 8192
+    assert restored._pooled_index_offset == 4200 // 4
+    assert restored._pooled_index_ratio == 4
+    assert restored._pooled_index_keys is pooled
