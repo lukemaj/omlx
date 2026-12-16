@@ -10,7 +10,10 @@ position, so a verify row has the bits of its decode step.
 from __future__ import annotations
 
 import functools
+import logging
 import math
+
+logger = logging.getLogger(__name__)
 
 import mlx.core as mx
 
@@ -227,64 +230,362 @@ _SELECT_SOURCE = r"""
     }
 """
 
+
+# Two-stage partitioned exact top-K selector: supports >262k (up to 2M+) tokens
+# on M2 Ultra (TG<=512) and parallelizes radix-select across 16-64 threadgroups.
+_SELECT_PART_SOURCE = r"""
+    const uint row = threadgroup_position_in_grid.y;
+    const uint part = threadgroup_position_in_grid.z;
+    const uint stride = uint(head_scores_shape[1]);
+    const uint key_tokens = uint(past[0]) + row + 1;
+    const uint n = key_tokens / R;
+    const uint chunk = (n + PARTS - 1u) / PARTS;
+    const uint start = part * chunk;
+    const uint end = start < n ? min(n, start + chunk) : start;
+    const uint m = end - start;
+    const auto row_scores = head_scores + ulong(row) * H * stride;
+    device uint* out_keys = cand_keys + (ulong(row) * PARTS + part) * K;
+    device int* out_idx = cand_idx + (ulong(row) * PARTS + part) * K;
+    const uint tid = thread_position_in_threadgroup.x;
+    const float div = divisor[0];
+
+    if (m <= K) {
+        for (uint i = tid; i < K; i += TG) {
+            if (i < m) {
+                const uint e = start + i;
+                out_keys[i] = qsa_rows_order_key(
+                    qsa_rows_block_score(row_scores, stride, e, H, div));
+                out_idx[i] = int(e);
+            } else {
+                out_keys[i] = 0u;
+                out_idx[i] = -1;
+            }
+        }
+        return;
+    }
+
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint decided[2];
+    threadgroup uint sg_counts[PER][TG / 32];
+
+    uint keys[PER];
+    for (uint j = 0; j < PER; ++j) {
+        const uint local_e = j * TG + tid;
+        keys[j] = local_e < m
+            ? qsa_rows_order_key(
+                  qsa_rows_block_score(row_scores, stride, start + local_e, H, div))
+            : 0u;
+    }
+
+    uint prefix = 0;
+    uint remaining = K;
+    for (uint pass = 0; pass < 4; ++pass) {
+        const uint shift = 24 - 8 * pass;
+        for (uint b = tid; b < 256u; b += TG) {
+            atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < PER; ++j) {
+            const uint local_e = j * TG + tid;
+            if (local_e < m && (pass == 0 || (keys[j] >> (shift + 8)) == prefix)) {
+                atomic_fetch_add_explicit(
+                    &hist[(keys[j] >> shift) & 255u], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            uint counts[8];
+            uint owned = 0;
+            for (uint j = 0; j < 8; ++j) {
+                counts[j] = atomic_load_explicit(&hist[8 * lane + j], memory_order_relaxed);
+                owned += counts[j];
+            }
+            const uint above = simd_sum(owned) - simd_prefix_inclusive_sum(owned);
+            if (above < remaining && remaining <= above + owned) {
+                uint acc = above;
+                for (int j = 7; j >= 0; --j) {
+                    if (acc + counts[j] >= remaining) {
+                        decided[0] = (prefix << 8) | (8 * lane + uint(j));
+                        decided[1] = remaining - acc;
+                        break;
+                    }
+                    acc += counts[j];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = decided[0];
+        remaining = decided[1];
+    }
+
+    const uint threshold = prefix;
+    const uint skip =
+        atomic_load_explicit(&hist[threshold & 255u], memory_order_relaxed) - remaining;
+
+    constexpr uint WORDS = (PER + 31) / 32;
+    uint hits[WORDS];
+    for (uint w = 0; w < WORDS; ++w) {
+        hits[w] = 0;
+    }
+    if (skip == 0) {
+        for (uint j = 0; j < PER; ++j) {
+            hits[j >> 5] |= uint(j * TG + tid < m && keys[j] >= threshold) << (j & 31u);
+        }
+    } else {
+        uint ties[WORDS];
+        for (uint w = 0; w < WORDS; ++w) {
+            ties[w] = 0;
+        }
+        for (uint j = 0; j < PER; ++j) {
+            const uint tie = uint(j * TG + tid < m && keys[j] == threshold);
+            ties[j >> 5] |= tie << (j & 31u);
+            const uint simd_ties = simd_sum(tie);
+            if (lane == 0) {
+                sg_counts[j][sg] = simd_ties;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint carry = 0;
+        for (uint j = 0; j < PER; ++j) {
+            const uint v = lane < (TG / 32u) ? sg_counts[j][lane] : 0u;
+            const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
+            const uint tie = (ties[j >> 5] >> (j & 31u)) & 1u;
+            const uint rank = carry + before + simd_prefix_exclusive_sum(tie);
+            const bool won = keys[j] > threshold || (tie && rank >= skip);
+            hits[j >> 5] |= uint(j * TG + tid < m && won) << (j & 31u);
+            carry += simd_sum(v);
+        }
+    }
+
+    if (skip != 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint j = 0; j < PER; ++j) {
+        const uint simd_hits = simd_sum((hits[j >> 5] >> (j & 31u)) & 1u);
+        if (lane == 0) {
+            sg_counts[j][sg] = simd_hits;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint carry = 0;
+    for (uint j = 0; j < PER; ++j) {
+        const uint v = lane < (TG / 32u) ? sg_counts[j][lane] : 0u;
+        const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
+        const uint hit = (hits[j >> 5] >> (j & 31u)) & 1u;
+        const uint rank = carry + before + simd_prefix_exclusive_sum(hit);
+        if (hit) {
+            const uint local_e = j * TG + tid;
+            out_keys[rank] = keys[j];
+            out_idx[rank] = int(start + local_e);
+        }
+        carry += simd_sum(v);
+    }
+"""
+
+_SELECT_MERGE_SOURCE = r"""
+    const uint row = threadgroup_position_in_grid.y;
+    const uint key_tokens = uint(past[0]) + row + 1;
+    const uint n = key_tokens / R;
+    const uint tail = key_tokens - n * R;
+    const uint total_cands = PARTS * K;
+    const device uint* row_ckeys = cand_keys + ulong(row) * total_cands;
+    const device int* row_cidx = cand_idx + ulong(row) * total_cands;
+    device int* row_tokens = tokens + ulong(row) * (K * R + R - 1);
+    const uint tid = thread_position_in_threadgroup.x;
+
+    if (n <= K) {
+        for (uint t = tid; t < K * R + R - 1; t += TG) {
+            row_tokens[t] = t < key_tokens ? int(t) : 0;
+        }
+        return;
+    }
+
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint decided[2];
+    threadgroup uint sg_counts[PER][TG / 32];
+
+    constexpr uint WORDS = (PER + 31) / 32;
+    uint keys[PER];
+    uint valid[WORDS];
+    for (uint w = 0; w < WORDS; ++w) {
+        valid[w] = 0u;
+    }
+    for (uint j = 0; j < PER; ++j) {
+        const uint c = j * TG + tid;
+        if (c < total_cands && row_cidx[c] >= 0) {
+            keys[j] = row_ckeys[c];
+            valid[j >> 5] |= 1u << (j & 31u);
+        } else {
+            keys[j] = 0u;
+        }
+    }
+
+    uint prefix = 0;
+    uint remaining = K;
+    for (uint pass = 0; pass < 4; ++pass) {
+        const uint shift = 24 - 8 * pass;
+        for (uint b = tid; b < 256u; b += TG) {
+            atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < PER; ++j) {
+            const bool ok = ((valid[j >> 5] >> (j & 31u)) & 1u) != 0u;
+            if (ok && (pass == 0 || (keys[j] >> (shift + 8)) == prefix)) {
+                atomic_fetch_add_explicit(
+                    &hist[(keys[j] >> shift) & 255u], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            uint counts[8];
+            uint owned = 0;
+            for (uint j = 0; j < 8; ++j) {
+                counts[j] = atomic_load_explicit(&hist[8 * lane + j], memory_order_relaxed);
+                owned += counts[j];
+            }
+            const uint above = simd_sum(owned) - simd_prefix_inclusive_sum(owned);
+            if (above < remaining && remaining <= above + owned) {
+                uint acc = above;
+                for (int j = 7; j >= 0; --j) {
+                    if (acc + counts[j] >= remaining) {
+                        decided[0] = (prefix << 8) | (8 * lane + uint(j));
+                        decided[1] = remaining - acc;
+                        break;
+                    }
+                    acc += counts[j];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = decided[0];
+        remaining = decided[1];
+    }
+
+    const uint threshold = prefix;
+    const uint skip =
+        atomic_load_explicit(&hist[threshold & 255u], memory_order_relaxed) - remaining;
+
+    uint hits[WORDS];
+    for (uint w = 0; w < WORDS; ++w) {
+        hits[w] = 0;
+    }
+    if (skip == 0) {
+        for (uint j = 0; j < PER; ++j) {
+            const bool ok = ((valid[j >> 5] >> (j & 31u)) & 1u) != 0u;
+            hits[j >> 5] |= uint(ok && keys[j] >= threshold) << (j & 31u);
+        }
+    } else {
+        uint ties[WORDS];
+        for (uint w = 0; w < WORDS; ++w) {
+            ties[w] = 0;
+        }
+        for (uint j = 0; j < PER; ++j) {
+            const bool ok = ((valid[j >> 5] >> (j & 31u)) & 1u) != 0u;
+            const uint tie = uint(ok && keys[j] == threshold);
+            ties[j >> 5] |= tie << (j & 31u);
+            const uint simd_ties = simd_sum(tie);
+            if (lane == 0) {
+                sg_counts[j][sg] = simd_ties;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint carry = 0;
+        for (uint j = 0; j < PER; ++j) {
+            const uint v = lane < (TG / 32u) ? sg_counts[j][lane] : 0u;
+            const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
+            const uint tie = (ties[j >> 5] >> (j & 31u)) & 1u;
+            const uint rank = carry + before + simd_prefix_exclusive_sum(tie);
+            const bool ok = ((valid[j >> 5] >> (j & 31u)) & 1u) != 0u;
+            const bool won = keys[j] > threshold || (tie && rank >= skip);
+            hits[j >> 5] |= uint(ok && won) << (j & 31u);
+            carry += simd_sum(v);
+        }
+    }
+
+    if (skip != 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint j = 0; j < PER; ++j) {
+        const uint simd_hits = simd_sum((hits[j >> 5] >> (j & 31u)) & 1u);
+        if (lane == 0) {
+            sg_counts[j][sg] = simd_hits;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint carry = 0;
+    for (uint j = 0; j < PER; ++j) {
+        const uint v = lane < (TG / 32u) ? sg_counts[j][lane] : 0u;
+        const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
+        const uint hit = (hits[j >> 5] >> (j & 31u)) & 1u;
+        const uint rank = carry + before + simd_prefix_exclusive_sum(hit);
+        if (hit) {
+            const int e = row_cidx[j * TG + tid];
+            for (uint r = 0; r < R; ++r) {
+                row_tokens[rank * R + r] = e * int(R) + int(r);
+            }
+        }
+        carry += simd_sum(v);
+    }
+    if (tid < R - 1) {
+        row_tokens[K * R + tid] = tid < tail ? int(n * R + tid) : 0;
+    }
+"""
+
 # omlx_sdpa_decode_2pass_2 with a row axis, then R_v^-1 = signs * H(.) / sqrt(D).
 _TQ_PASS2_SOURCE = r"""
-    constexpr int BN = 32;
     constexpr int BD = 32;
     constexpr int elem_per_thread = D / BD;
     typedef float U;
 
     thread U o[elem_per_thread] = {0};
-    threadgroup U outputs[BN * BD];
+    threadgroup U scratch[BN * D];
 
     const uint simd_gid = simdgroup_index_in_threadgroup;
     const uint simd_lid = thread_index_in_simdgroup;
     const long q_offset = threadgroup_position_in_grid.x;
-    const device float* pp = partials + q_offset * BLOCKS * D + simd_gid * D
-        + simd_lid * elem_per_thread;
     const device float* sp = sums + q_offset * BLOCKS;
     const device float* mp = maxs + q_offset * BLOCKS;
 
-    U sum_exp_score = 0.0;
     U max_score = Limits<U>::finite_min;
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        max_score = max(max_score, mp[simd_lid + BN * b]);
+    for (int idx = int(simd_lid); idx < BLOCKS; idx += BD) {
+        max_score = max(max_score, mp[idx]);
     }
     max_score = simd_max(max_score);
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        U factor = fast::exp(mp[simd_lid + BN * b] - max_score);
-        sum_exp_score += factor * sp[simd_lid + BN * b];
+
+    U sum_exp_score = 0.0f;
+    for (int idx = int(simd_lid); idx < BLOCKS; idx += BD) {
+        U factor = fast::exp(mp[idx] - max_score);
+        sum_exp_score += factor * sp[idx];
     }
     sum_exp_score = simd_sum(sum_exp_score);
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        U factor = fast::exp(mp[simd_gid] - max_score);
+
+    for (int b = int(simd_gid); b < BLOCKS; b += BN) {
+        U factor = fast::exp(mp[b] - max_score);
+        const device float* pb = partials + (q_offset * BLOCKS + b) * D
+            + simd_lid * elem_per_thread;
         for (int i = 0; i < elem_per_thread; i++) {
-            o[i] += factor * pp[i];
+            o[i] += factor * pb[i];
         }
-        mp += BN;
-        sp += BN;
-        pp += BN * D;
     }
+
     for (int i = 0; i < elem_per_thread; i++) {
-        outputs[simd_lid * BD + simd_gid] = o[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
-        o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    // Every lane of simdgroup g holds rotated coordinates [g * 8, g * 8 + 8):
-    // gather them, then simdgroup 0 applies R_v^-1 = signs * H(.) / sqrt(D).
-    threadgroup U rotated[D];
-    if (simd_lid == 0) {
-        for (int i = 0; i < elem_per_thread; i++) {
-            rotated[simd_gid * elem_per_thread + i] = o[i];
-        }
+        scratch[simd_gid * D + simd_lid * elem_per_thread + i] = o[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
     if (simd_gid == 0) {
         U x[elem_per_thread];
         for (int i = 0; i < elem_per_thread; i++) {
-            x[i] = rotated[simd_lid * elem_per_thread + i];
+            U acc = 0.0f;
+            const int col = int(simd_lid) * elem_per_thread + i;
+            for (int g = 0; g < BN; ++g) {
+                acc += scratch[g * D + col];
+            }
+            x[i] = sum_exp_score == 0.0f ? acc : (acc / sum_exp_score);
         }
         qsa_tq_hadamard<elem_per_thread>(x, simd_lid);
         const U inv = metal::rsqrt(U(D));
@@ -570,6 +871,22 @@ def _kernels():
             source=_SELECT_SOURCE,
             ensure_row_contiguous=True,
         ),
+        "select_part": mx.fast.metal_kernel(
+            name="omlx_qwen4_qsa_tq_select_part",
+            input_names=["head_scores", "divisor", "past"],
+            output_names=["cand_keys", "cand_idx"],
+            header=_SELECT_HEADER,
+            source=_SELECT_PART_SOURCE,
+            ensure_row_contiguous=True,
+        ),
+        "select_merge": mx.fast.metal_kernel(
+            name="omlx_qwen4_qsa_tq_select_merge",
+            input_names=["cand_keys", "cand_idx", "past"],
+            output_names=["tokens"],
+            header=_SELECT_HEADER,
+            source=_SELECT_MERGE_SOURCE,
+            ensure_row_contiguous=True,
+        ),
         "tq_pack": mx.fast.metal_kernel(
             name="omlx_qwen4_qsa_tq_pack",
             input_names=["keys", "values", "k_signs", "v_signs", "k_mids", "v_mids"],
@@ -671,12 +988,35 @@ def _select_plan(
     ):
         return None
     plans = []
-    for tg in _SELECT_TG_CANDIDATES:
-        pt = 1
-        while pt * tg < blocks:
-            pt *= 2
-        if pt <= _SELECT_MAX_PER_THREAD and pt * (tg // 32) <= 4096:
-            plans.append((tg, pt))
+    use_part = blocks > max(4096, 4 * block_topk)
+    if use_part:
+        parts = min(32, max(4, -(-blocks // 4096)))
+        while parts > 2 and parts * block_topk > 16384:
+            parts //= 2
+        chunk = (blocks + parts - 1) // parts
+        total_cands = parts * block_topk
+        tg_order = (256, 128) if total_cands > 4096 else (512, 256, 128)
+        for tg in tg_order:
+            pt_part = 1
+            while pt_part * tg < chunk:
+                pt_part *= 2
+            pt_merge = 1
+            while pt_merge * tg < total_cands:
+                pt_merge *= 2
+            if (
+                pt_part <= _SELECT_MAX_PER_THREAD
+                and pt_merge <= _SELECT_MAX_PER_THREAD
+                and pt_part * (tg // 32) <= 4096
+                and pt_merge * (tg // 32) <= 4096
+            ):
+                plans.append((tg, pt_part, parts, pt_merge))
+    else:
+        for tg in (512, 256, 128):
+            pt = 1
+            while pt * tg < blocks:
+                pt *= 2
+            if pt <= _SELECT_MAX_PER_THREAD and pt * (tg // 32) <= 4096:
+                plans.append((tg, pt, 1, 0))
     return tuple(plans) if plans else None
 
 
@@ -696,7 +1036,18 @@ def _past(past_len: int) -> mx.array:
     return mx.array([past_len], dtype=mx.int32)
 
 
-def _select(kernels, index_queries, pooled_keys, past, ratio, block_topk, tg, per_thread):
+def _select(
+    kernels,
+    index_queries,
+    pooled_keys,
+    past,
+    ratio,
+    block_topk,
+    tg,
+    per_thread,
+    parts=1,
+    merge_per_thread=0,
+):
     _, index_heads, rows, index_dim = index_queries.shape
     blocks = pooled_keys.shape[1]
     vectors = rows * index_heads
@@ -711,7 +1062,22 @@ def _select(kernels, index_queries, pooled_keys, past, ratio, block_topk, tg, pe
         output_shapes=[(vectors, blocks)],
         output_dtypes=[mx.float32],
     )[0]
-    return kernels["select"](
+    if parts <= 1:
+        return kernels["select"](
+            inputs=[head_scores, _scalar(math.sqrt(index_dim)), past],
+            template=[
+                ("TG", tg),
+                ("H", index_heads),
+                ("K", block_topk),
+                ("R", ratio),
+                ("PER", per_thread),
+            ],
+            grid=(tg, rows, 1),
+            threadgroup=(tg, 1, 1),
+            output_shapes=[(rows, block_topk * ratio + ratio - 1)],
+            output_dtypes=[mx.int32],
+        )[0]
+    cand_keys, cand_idx = kernels["select_part"](
         inputs=[head_scores, _scalar(math.sqrt(index_dim)), past],
         template=[
             ("TG", tg),
@@ -719,6 +1085,21 @@ def _select(kernels, index_queries, pooled_keys, past, ratio, block_topk, tg, pe
             ("K", block_topk),
             ("R", ratio),
             ("PER", per_thread),
+            ("PARTS", parts),
+        ],
+        grid=(tg, rows, parts),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(rows, parts * block_topk), (rows, parts * block_topk)],
+        output_dtypes=[mx.uint32, mx.int32],
+    )
+    return kernels["select_merge"](
+        inputs=[cand_keys, cand_idx, past],
+        template=[
+            ("TG", tg),
+            ("K", block_topk),
+            ("R", ratio),
+            ("PER", merge_per_thread),
+            ("PARTS", parts),
         ],
         grid=(tg, rows, 1),
         threadgroup=(tg, 1, 1),
@@ -740,6 +1121,7 @@ def _run(signature, build):
         return output
     except Exception as error:
         _FAILED[signature] = str(error)
+        logger.warning("qsa_turboquant kernel failed (%s): %s", signature, error)
         return None
 
 
@@ -824,7 +1206,7 @@ def qsa_turboquant_attention(
             or compress_ratio <= 0
         ):
             return None
-        plans = ((0, 0),)
+        plans = ((0, 0, 1, 0),)
         index_shape = ()
     else:
         plans = _select_plan(
@@ -842,84 +1224,102 @@ def qsa_turboquant_attention(
         index_shape = (index_queries.shape[1], index_queries.shape[3])
     sdpa_blocks = _TQ_PARTITIONS
 
-    for tg, per_thread in plans:
-        signature = (
-            "tq",
-            dtype,
-            rows,
-            query_heads,
-            kv_heads,
-            head_dim,
-            k_bits,
-            v_bits,
-            index_shape,
-            compress_ratio,
-            block_topk,
-            tg,
-            per_thread,
-            dense,
-        )
-        if signature in _FAILED:
-            continue
+    for tg, per_thread, parts, merge_per_thread in plans:
+        for pass2_bn in (16, 8):
+            signature = (
+                "tq",
+                dtype,
+                rows,
+                query_heads,
+                kv_heads,
+                head_dim,
+                k_bits,
+                v_bits,
+                index_shape,
+                compress_ratio,
+                block_topk,
+                tg,
+                per_thread,
+                parts,
+                merge_per_thread,
+                pass2_bn,
+                dense,
+            )
+            if signature in _FAILED:
+                continue
 
-        def build(tg=tg, per_thread=per_thread):
-            kernels = _kernels()
-            past = _past(past_len)
-            tokens = (
-                _dense_tokens()
-                if dense
-                else _select(
-                    kernels,
-                    index_queries,
-                    pooled_keys,
-                    past,
-                    compress_ratio,
-                    block_topk,
-                    tg,
-                    per_thread,
+            def build(
+                tg=tg,
+                per_thread=per_thread,
+                parts=parts,
+                merge_per_thread=merge_per_thread,
+                pass2_bn=pass2_bn,
+            ):
+                kernels = _kernels()
+                past = _past(past_len)
+                tokens = (
+                    _dense_tokens()
+                    if dense
+                    else _select(
+                        kernels,
+                        index_queries,
+                        pooled_keys,
+                        past,
+                        compress_ratio,
+                        block_topk,
+                        tg,
+                        per_thread,
+                        parts,
+                        merge_per_thread,
+                    )
                 )
-            )
-            partials, sums, maxs = kernels["tq_pass1"](
-                inputs=[
-                    queries,
-                    k_signs.astype(mx.float32),
-                    packed,
-                    key_codec.codebook.astype(mx.float32),
-                    value_codec.codebook.astype(mx.float32),
-                    tokens,
-                    past,
-                    _scalar(scale),
-                ],
-                template=[
-                    ("T", dtype),
-                    ("D", head_dim),
-                    ("KBITS", k_bits),
-                    ("VBITS", v_bits),
-                    ("BLOCKS", sdpa_blocks),
-                    ("K", block_topk),
-                    ("R", compress_ratio),
-                    ("DENSE", dense),
-                ],
-                grid=(32 * kv_heads, (query_heads // kv_heads) * rows, sdpa_blocks),
-                threadgroup=(32, query_heads // kv_heads, 1),
-                output_shapes=[
-                    (rows * query_heads, sdpa_blocks, head_dim),
-                    (rows * query_heads, sdpa_blocks),
-                    (rows * query_heads, sdpa_blocks),
-                ],
-                output_dtypes=[mx.float32, mx.float32, mx.float32],
-            )
-            return kernels["tq_pass2"](
-                inputs=[partials, sums, maxs, v_signs.astype(mx.float32)],
-                template=[("T", dtype), ("D", head_dim), ("BLOCKS", sdpa_blocks)],
-                grid=(rows * query_heads * 1024, 1, 1),
-                threadgroup=(1024, 1, 1),
-                output_shapes=[(rows, query_heads, head_dim)],
-                output_dtypes=[dtype],
-            )[0]
-        out = _run(signature, build)
-        if out is not None:
-            return out
+                partials, sums, maxs = kernels["tq_pass1"](
+                    inputs=[
+                        queries,
+                        k_signs.astype(mx.float32),
+                        packed,
+                        key_codec.codebook.astype(mx.float32),
+                        value_codec.codebook.astype(mx.float32),
+                        tokens,
+                        past,
+                        _scalar(scale),
+                    ],
+                    template=[
+                        ("T", dtype),
+                        ("D", head_dim),
+                        ("KBITS", k_bits),
+                        ("VBITS", v_bits),
+                        ("BLOCKS", sdpa_blocks),
+                        ("K", block_topk),
+                        ("R", compress_ratio),
+                        ("DENSE", dense),
+                    ],
+                    grid=(32 * kv_heads, (query_heads // kv_heads) * rows, sdpa_blocks),
+                    threadgroup=(32, query_heads // kv_heads, 1),
+                    output_shapes=[
+                        (rows * query_heads, sdpa_blocks, head_dim),
+                        (rows * query_heads, sdpa_blocks),
+                        (rows * query_heads, sdpa_blocks),
+                    ],
+                    output_dtypes=[mx.float32, mx.float32, mx.float32],
+                )
+                pass2_tg = pass2_bn * 32
+                return kernels["tq_pass2"](
+                    inputs=[partials, sums, maxs, v_signs.astype(mx.float32)],
+                    template=[
+                        ("T", dtype),
+                        ("D", head_dim),
+                        ("BLOCKS", sdpa_blocks),
+                        ("BN", pass2_bn),
+                    ],
+                    grid=(rows * query_heads * pass2_tg, 1, 1),
+                    threadgroup=(pass2_tg, 1, 1),
+                    output_shapes=[(rows, query_heads, head_dim)],
+                    output_dtypes=[dtype],
+                )[0]
+            out = _run(signature, build)
+            if out is not None:
+                return out
     return None
 
 
