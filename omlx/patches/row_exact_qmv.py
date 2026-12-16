@@ -491,7 +491,7 @@ def _launch_geometry(
     )
     if (
         rows_per_group == 1
-        and bits == 8
+        and bits in (6, 8)
         and fast
         and n * k >= _PADDED_ROWS_MIN_WEIGHT_BYTES
     ):

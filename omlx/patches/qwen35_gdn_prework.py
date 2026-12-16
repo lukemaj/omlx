@@ -1756,7 +1756,7 @@ def _build_qwen4_decode_plan(module):
             base_out.group_size,
             base_out.mode,
             dtype,
-            _QWEN4_OUT_QMV_RPS,
+            2 if (_is_g14d() and base_out.bits == 8 and base_out.weight.shape[0] % 4 == 0) else _QWEN4_OUT_QMV_RPS,
         )
         if isinstance(base_out, nn.QuantizedLinear)
         else None,
@@ -1847,10 +1847,17 @@ def _qwen4_verify_out_geometry(rows):
 # Ultra (oQ5e: 6-bit in-, 5-bit out-projection), each inside the unrolled
 # tile's register envelope at every bit width the kernel serves (at most 16
 # values per lane). Other block sizes keep the pairs above.
+@functools.cache
+def _is_g14d() -> bool:
+    return str(mx.device_info().get("architecture", "")) == "applegpu_g14d"
+
+
 _QWEN4_VERIFY_IN_TILES = {2: (1, 2), 3: (2, 3), 4: (4, 2), 5: (2, 5), 6: (4, 3), 7: (8, 1), 8: (4, 2)}
 _QWEN4_VERIFY_IN_TILES_8BIT = {**_QWEN4_VERIFY_IN_TILES, 4: (4, 4), 8: (4, 4), 12: (4, 4)}
+_QWEN4_VERIFY_IN_TILES_8BIT_G14D = {**_QWEN4_VERIFY_IN_TILES_8BIT, 2: (2, 2), 7: (2, 7)}
 _QWEN4_VERIFY_OUT_TILES = {2: (4, 1), 3: (4, 3), 4: (2, 4), 5: (2, 5), 6: (4, 3), 7: (4, 1), 8: (2, 4)}
 _QWEN4_VERIFY_OUT_TILES_8BIT = {**_QWEN4_VERIFY_OUT_TILES, 2: (2, 2), 12: (2, 4)}
+_QWEN4_VERIFY_OUT_TILES_8BIT_G14D = {**_QWEN4_VERIFY_OUT_TILES_8BIT, 7: (2, 7)}
 
 
 def _qwen4_verify_in_tile(rows):
@@ -1858,6 +1865,8 @@ def _qwen4_verify_in_tile(rows):
 
 
 def _qwen4_verify_in_tile_8bit(rows):
+    if _is_g14d():
+        return _QWEN4_VERIFY_IN_TILES_8BIT_G14D.get(rows) or _qwen4_verify_in_geometry(rows)
     return _QWEN4_VERIFY_IN_TILES_8BIT.get(rows) or _qwen4_verify_in_geometry(rows)
 
 
@@ -1866,6 +1875,8 @@ def _qwen4_verify_out_tile(rows):
 
 
 def _qwen4_verify_out_tile_8bit(rows):
+    if _is_g14d():
+        return _QWEN4_VERIFY_OUT_TILES_8BIT_G14D.get(rows) or _qwen4_verify_out_geometry(rows)
     return _QWEN4_VERIFY_OUT_TILES_8BIT.get(rows) or _qwen4_verify_out_geometry(rows)
 
 
