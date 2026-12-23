@@ -2186,6 +2186,8 @@ class SchedulerConfig:
     # Per-forward embedding input chunk size
     embedding_batch_size: int = 32
     prefill_step_size: int = 2048
+    # Persist completed prefill blocks to SSD every N newly-prefilled tokens (0 disables).
+    prefill_checkpoint_interval_tokens: int = 16384
     # When True, long prefills are processed one chunk per step() call,
     # interleaved with decode steps for already-running requests. This
     # reduces TTFT for concurrent requests but adds per-step overhead.
@@ -4955,6 +4957,11 @@ class Scheduler:
                 prompt_cache=prompt_cache,
             )
 
+        checkpoint_interval = int(
+            getattr(self.config, "prefill_checkpoint_interval_tokens", 16384) or 0
+        )
+        last_checkpoint_tokens = base_size
+
         while input_arr.shape[1] > 0:
             _trace_chunk_start = time.perf_counter()
             _trace_processed_before = processed_tokens
@@ -4962,7 +4969,7 @@ class Scheduler:
             Scheduler._reserve_prefill_capacity(self, prompt_cache, reserve_tokens, request)
             remaining = input_arr.shape[1]
             prefill_step_size = self._prefill_step_size_for_progress(
-                processed_tokens, remaining
+                processed_tokens, remaining, kv_len=base_size + processed_tokens
             )
             n_to_process = min(prefill_step_size, remaining)
 
@@ -5089,7 +5096,9 @@ class Scheduler:
                     next_n = (
                         _expected_chunk_len(
                             self._prefill_step_size_for_progress(
-                                processed_tokens + n_to_process, rest
+                                processed_tokens + n_to_process,
+                                rest,
+                                kv_len=base_size + processed_tokens + n_to_process,
                             ),
                             rest,
                             base_size + processed_tokens + n_to_process,
@@ -5116,7 +5125,9 @@ class Scheduler:
                     after = processed_tokens + n_to_process
                     model_kwargs["next_prefill_tokens"] = (
                         _expected_chunk_len(
-                            self._prefill_step_size_for_progress(after, rest),
+                            self._prefill_step_size_for_progress(
+                                after, rest, kv_len=base_size + after
+                            ),
                             rest,
                             base_size + after,
                             boundary_enabled,
@@ -5135,16 +5146,28 @@ class Scheduler:
                     first_chunk=processed_tokens == 0,
                 )
                 _bind_prefill_prompt_ids(self.model, request)
-                prefill_out = prefill_model(
-                    input_arr[:, :n_to_process],
-                    cache=prompt_cache,
-                    **model_kwargs,
-                )
-                if capture_from is not None:
-                    self._dflash_seed_prefill(
-                        request, prefill_out, capture_from, chunk_start + capture_from
+                try:
+                    prefill_out = prefill_model(
+                        input_arr[:, :n_to_process],
+                        cache=prompt_cache,
+                        **model_kwargs,
                     )
-                mx.eval([c.state for c in prompt_cache])
+                    if capture_from is not None:
+                        self._dflash_seed_prefill(
+                            request, prefill_out, capture_from, chunk_start + capture_from
+                        )
+                    mx.eval([c.state for c in prompt_cache])
+                except Exception as e:
+                    if is_command_buffer_error(e) and last_checkpoint_tokens > base_size:
+                        logger.warning(
+                            "Metal error during prefill of %s at %d/%d tokens; "
+                            "%d tokens already checkpointed to SSD cache",
+                            request.request_id,
+                            base_size + processed_tokens,
+                            base_size + total_length,
+                            last_checkpoint_tokens,
+                        )
+                    raise
                 input_arr = input_arr[:, n_to_process:]
                 if embeds_array is not None:
                     embeds_array = embeds_array[:, n_to_process:]
@@ -5197,9 +5220,9 @@ class Scheduler:
             if uid is not None:
                 self._on_prompt_progress([(uid, processed_tokens, total_length)])
 
+            total_tokens = base_size + processed_tokens
             # Boundary snapshot emission
             if boundary_enabled:
-                total_tokens = base_size + processed_tokens
                 if should_emit_prefill_boundary(
                     total_tokens=total_tokens,
                     block_size=block_size,
@@ -5214,14 +5237,52 @@ class Scheduler:
                         request, prompt_cache, total_tokens
                     )
 
-            Scheduler._check_post_prefill_memory(
-                self,
-                request_id=request.request_id,
-                chunk_tokens=n_to_process,
-                processed_tokens=processed_tokens,
-                total_tokens=total_length,
-                loop_label="external",
+            # Periodic durable SSD checkpoint during long prefills so an abort,
+            # hard-pressure eviction, or Metal GPU reset loses at most one interval.
+            checkpoint_target = (
+                emitted_boundaries.get(request.request_id, 0)
+                if boundary_enabled
+                else ((total_tokens // block_size) * block_size if block_size > 0 else 0)
             )
+            if (
+                checkpoint_interval > 0
+                and input_arr.shape[1] > 0
+                and checkpoint_target - last_checkpoint_tokens >= checkpoint_interval
+                and not self._admission_paused
+                and self._can_checkpoint_prefill_cache(request, prompt_cache)
+            ):
+                Scheduler._clear_cache(self)
+                if (
+                    self._checkpoint_prefill_progress(
+                        request, prompt_cache, checkpoint_target
+                    )
+                    > 0
+                ):
+                    last_checkpoint_tokens = checkpoint_target
+
+            try:
+                Scheduler._check_post_prefill_memory(
+                    self,
+                    request_id=request.request_id,
+                    chunk_tokens=n_to_process,
+                    processed_tokens=processed_tokens,
+                    total_tokens=total_length,
+                    loop_label="external",
+                )
+            except RuntimeError:
+                if (
+                    checkpoint_target > last_checkpoint_tokens
+                    and self._can_checkpoint_prefill_cache(request, prompt_cache)
+                ):
+                    Scheduler._clear_cache(self)
+                    if (
+                        self._checkpoint_prefill_progress(
+                            request, prompt_cache, checkpoint_target
+                        )
+                        > 0
+                    ):
+                        last_checkpoint_tokens = checkpoint_target
+                raise
 
             # Check for pending aborts between prefill chunks.
             abort_uids = self._check_pending_aborts_for_uids(
@@ -7229,11 +7290,24 @@ class Scheduler:
             return True
         return self._current_usage_bytes() >= self._memory_limit_bytes
 
+    def _long_context_qsa_prefill_cap(self, kv_len: int) -> int:
+        """Cap QSA prefill chunk size at long context to bound indexer memory and Metal command duration."""
+        if kv_len <= 0 or not self._qwen4_prefill_accounting_enabled():
+            return 0
+        if kv_len >= 400_000:
+            return 512
+        if kv_len >= 128_000:
+            return 1024
+        return 0
+
     def _prefill_step_size_for_progress(
-        self, processed_tokens: int, remaining_tokens: int
+        self, processed_tokens: int, remaining_tokens: int, *, kv_len: int = 0
     ) -> int:
         """Return the scheduler prefill chunk size for the current progress."""
         size = self._base_prefill_step_size(processed_tokens, remaining_tokens)
+        qsa_cap = self._long_context_qsa_prefill_cap(kv_len)
+        if qsa_cap and size > qsa_cap:
+            size = qsa_cap
         cap = self._contended_prefill_cap()
         if cap and size > cap:
             logger.debug(
@@ -13837,6 +13911,68 @@ class Scheduler:
 
         logger.debug(f"Aborted request {request_id}")
         return True
+
+    def _can_checkpoint_prefill_cache(
+        self, request: "Request", prompt_cache: list[Any]
+    ) -> bool:
+        """True when prompt_cache can be stored mid-prefill without mutating it."""
+        if (
+            self.block_aware_cache is None
+            or getattr(request, "skip_cache_store", False)
+            or request.specprefill_indices is not None
+            or self._model_has_unreconstructible_cache()
+        ):
+            return False
+        if (
+            self._turboquant_kv_bits is not None
+            and self._turboquant_eligible(prompt_cache)
+            and getattr(self, "_turboquant_kv_scheme", "turboquant") == "turboquant"
+            and not any(_is_qsa_turboquant_source(c) for c in prompt_cache)
+        ):
+            return False
+        return True
+
+    def _checkpoint_prefill_progress(
+        self, request: "Request", prompt_cache: list[Any], total_tokens: int
+    ) -> int:
+        """Persist completed prefill blocks to SSD while keeping the live prefill intact."""
+        if total_tokens <= 0 or not self._can_checkpoint_prefill_cache(
+            request, prompt_cache
+        ):
+            return 0
+        started = time.perf_counter()
+        tokens = list(request.prompt_token_ids[:total_tokens])
+        try:
+            prepared = self._prepare_live_cache_store(
+                request.request_id, prompt_cache, tokens
+            )
+            if prepared is None:
+                return 0
+            stored = self._store_live_cache(
+                request,
+                f"{request.request_id}#checkpoint{total_tokens}",
+                prepared,
+                hot_cache_write_back=False,
+                keep_staged_files=True,
+            )
+        except Exception as e:
+            if is_command_buffer_error(e):
+                raise
+            logger.warning(
+                "Prefill SSD checkpoint at %d tokens failed for %s: %s",
+                total_tokens,
+                request.request_id,
+                e,
+            )
+            return 0
+        if stored > 0:
+            logger.info(
+                "Checkpointed %d prefill tokens of %s to SSD cache in %.3fs",
+                stored,
+                request.request_id,
+                time.perf_counter() - started,
+            )
+        return stored
 
     def _abort_keeps_cache(self, request: "Request") -> bool:
         """Whether a client cancel stores the request's computed prefix."""
