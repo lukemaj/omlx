@@ -1012,8 +1012,12 @@ class DFlashDrafter:
             for index, (n, slots_b) in enumerate(zip(lengths, write_slots)):
                 if not n:
                     continue
-                ring_keys[index, :, slots_b, :] = ctx_keys[index, :, :n, :]
-                ring_values[index, :, slots_b, :] = ctx_values[index, :, :n, :]
+                ring_keys[index : index + 1, :, slots_b, :] = ctx_keys[
+                    index : index + 1, :, :n, :
+                ]
+                ring_values[index : index + 1, :, slots_b, :] = ctx_values[
+                    index : index + 1, :, :n, :
+                ]
             new_keys.append(ring_keys)
             new_values.append(ring_values)
 
