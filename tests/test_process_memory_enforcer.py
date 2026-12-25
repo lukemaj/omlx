@@ -1644,9 +1644,43 @@ class TestMetalWiredLimit:
         self, mock_engine_pool, caplog
     ):
         mock_mx, request = self._start_custom(mock_engine_pool, caplog, cap_gb=44)
-        mock_mx.set_wired_limit.assert_called_once_with(44 * 1024**3)
+        # The custom ceiling is wired, not the 44 GB the kernel would allow.
+        assert [c.args[0] for c in mock_mx.set_wired_limit.call_args_list] == [
+            40 * 1024**3,
+            30 * 1024**3,
+        ]
         assert "Raise it with" not in caplog.text
         assert request == 30 * 1024**3
+
+    def test_released_wired_limit_is_armed_again_at_the_current_ceiling(
+        self, mock_engine_pool
+    ):
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=mock_engine_pool,
+            memory_guard_tier="custom",
+            memory_guard_custom_ceiling_gb=40.0,
+        )
+        with (
+            patch("omlx.settings.get_system_memory", return_value=48 * 1024**3),
+            patch(
+                "omlx.process_memory_enforcer.get_iogpu_wired_limit_bytes",
+                return_value=44 * 1024**3,
+            ),
+            patch("omlx.process_memory_enforcer.mx") as mock_mx,
+            patch.object(asyncio, "create_task", side_effect=_close_coro),
+        ):
+            mock_mx.set_wired_limit.return_value = 0
+            enforcer.start()
+            enforcer.release_wired_limit()
+            enforcer.release_wired_limit()
+            enforcer.memory_guard_custom_ceiling_bytes = 30 * 1024**3
+            enforcer.arm_wired_limit()
+            enforcer.arm_wired_limit()
+        assert [c.args[0] for c in mock_mx.set_wired_limit.call_args_list] == [
+            40 * 1024**3,
+            0,
+            30 * 1024**3,
+        ]
 
     def test_custom_tier_cap_below_custom_ceiling_suggests_custom_ceiling(
         self, mock_engine_pool, caplog

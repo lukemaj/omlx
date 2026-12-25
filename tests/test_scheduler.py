@@ -5180,12 +5180,12 @@ class TestPeriodicClearGating:
     def test_periodic_clear_threshold_scales_with_memory_limit(
         self, mock_model, mock_tokenizer
     ):
-        """Threshold must be max(memory_limit/3, 2 GiB) when limit is set."""
+        """Threshold must be max(memory_limit/8, 2 GiB) when limit is set."""
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
 
-        # Limit 30 GiB → threshold 10 GiB (memory_limit / 3)
-        scheduler._memory_limit_bytes = 30 * 1024**3
-        assert scheduler._periodic_clear_threshold_bytes() == 10 * 1024**3
+        # Limit 24 GiB → threshold 3 GiB (memory_limit / 8)
+        scheduler._memory_limit_bytes = 24 * 1024**3
+        assert scheduler._periodic_clear_threshold_bytes() == 3 * 1024**3
 
         # Limit 3 GiB → threshold 2 GiB (floor wins)
         scheduler._memory_limit_bytes = 3 * 1024**3
@@ -9259,25 +9259,14 @@ class TestFailAllRequestsSnapshotCleanup:
 class TestPeriodicClearThresholdCap:
     """The periodic-clear byte gate must stay reachable on big machines."""
 
-    def test_threshold_capped_at_16gib(self, mock_model, mock_tokenizer):
+    def test_threshold_capped_at_4gib(self, mock_model, mock_tokenizer):
         scheduler = Scheduler(
             model=mock_model,
             tokenizer=mock_tokenizer,
             config=SchedulerConfig(),
         )
         scheduler._memory_limit_bytes = 438 * 1024**3  # 512GB-class soft limit
-        assert scheduler._periodic_clear_threshold_bytes() == 16 * 1024**3
-
-    def test_threshold_small_limits_unchanged(self, mock_model, mock_tokenizer):
-        scheduler = Scheduler(
-            model=mock_model,
-            tokenizer=mock_tokenizer,
-            config=SchedulerConfig(),
-        )
-        scheduler._memory_limit_bytes = 24 * 1024**3
-        assert scheduler._periodic_clear_threshold_bytes() == 8 * 1024**3
-        scheduler._memory_limit_bytes = 0
-        assert scheduler._periodic_clear_threshold_bytes() == 2 * 1024**3
+        assert scheduler._periodic_clear_threshold_bytes() == 4 * 1024**3
 
 
 class TestHybridDecodeKvEvalDefault:

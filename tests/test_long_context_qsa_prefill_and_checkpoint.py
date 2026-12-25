@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import mlx.core as mx
+import pytest
 
 from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch
 from omlx.scheduler import Request, SamplingParams, Scheduler, SchedulerConfig
@@ -69,6 +71,54 @@ def test_long_context_qsa_prefill_cap():
 
     monitor.is_qwen4_gathered_prefill_profile.return_value = False
     assert sched._prefill_step_size_for_progress(0, 10000, kv_len=600_000) == 2048
+
+
+@pytest.mark.parametrize("path", ["external", "chunked"])
+@pytest.mark.parametrize(
+    "chunk_ms, expected",
+    [
+        # A model at 3 ms/token settles at 1024 instead of running 6 s chunks.
+        (lambda index, n: 3 * n, [2048, 1024, 1024, 1024, 1024, 1024, 1024]),
+        (lambda index, n: 100 * n, [2048, 1024, 512, 256, 256]),
+        # A cold first chunk does not leave the whole prompt on small chunks.
+        (lambda index, n: 5000 if index == 0 else 200, [2048, 1024, 2048, 2048]),
+        (lambda index, n: 3999, [2048, 2048, 2048, 2048]),
+    ],
+    ids=["slow", "floor", "cold_start", "within_limit"],
+)
+def test_slow_chunks_shrink_the_next_prefill_chunk(
+    mock_tokenizer, monkeypatch, path, chunk_ms, expected
+):
+    now = [100.0]
+    monkeypatch.setattr("omlx.scheduler.time.perf_counter", lambda: now[0])
+    chunks = []
+
+    def forward(tokens, **kwargs):
+        now[0] += chunk_ms(len(chunks), tokens.shape[1]) / 1000.0
+        chunks.append(tokens.shape[1])
+
+    model = MagicMock(side_effect=forward, layers=[], spec=["layers"])
+    scheduler = Scheduler(
+        model=model,
+        tokenizer=mock_tokenizer,
+        config=SchedulerConfig(
+            prefill_step_size=2048, chunked_prefill=True, paged_cache_block_size=0
+        ),
+    )
+    prompt = [1] * (sum(expected) + 1)
+    request = Request(
+        request_id="slow", prompt=prompt, sampling_params=SamplingParams()
+    )
+    request.prompt_token_ids = prompt
+    request.num_prompt_tokens = len(prompt)
+    cache = [SimpleNamespace(state=mx.zeros(1), offset=0)]
+    if path == "external":
+        scheduler._do_external_prefill(request, prompt, cache)
+    else:
+        state = scheduler._begin_prefill(request, prompt, cache)
+        while not scheduler._step_prefill_chunk(state):
+            pass
+    assert chunks == expected
 
 
 def test_periodic_prefill_checkpoint_survives_metal_error(mock_tokenizer, tmp_path, monkeypatch):
