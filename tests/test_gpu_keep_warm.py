@@ -15,9 +15,20 @@ from omlx.admin import routes as admin_routes
 from omlx.settings import GlobalSettings, ServerSettings
 
 
-def _entry(*, active: bool = False, loaded: bool = True, idle_for: float = 0.0):
+def _entry(
+    *,
+    active: bool = False,
+    loaded: bool = True,
+    idle_for: float = 0.0,
+    engine_type: str = "batched",
+):
     engine = SimpleNamespace(has_active_requests=lambda: active) if loaded else None
-    return SimpleNamespace(engine=engine, in_use=0, last_access=time.time() - idle_for)
+    return SimpleNamespace(
+        engine=engine,
+        engine_type=engine_type,
+        in_use=0,
+        last_access=time.time() - idle_for,
+    )
 
 
 @pytest.fixture
@@ -76,6 +87,18 @@ async def test_ticks_stop_after_the_idle_window(pool):
     assert await _settle(pool) > 0
 
     await pool._stop_gpu_keep_warm()
+
+
+@pytest.mark.parametrize("engine_type", ["embedding", "reranker"])
+def test_only_streaming_models_need_ticks(pool, engine_type):
+    pool._entries["small"] = _entry(engine_type=engine_type)
+    assert pool._gpu_keep_warm_needed() is False
+    # Neither recent nor running embedding work changes the answer for an LLM.
+    pool._entries["small"] = _entry(engine_type=engine_type, active=True)
+    pool._entries["llm"] = _entry(idle_for=ep._GPU_KEEP_WARM_IDLE_WINDOW_S + 1)
+    assert pool._gpu_keep_warm_needed() is False
+    pool._entries["llm"] = _entry()
+    assert pool._gpu_keep_warm_needed() is True
 
 
 @pytest.mark.asyncio

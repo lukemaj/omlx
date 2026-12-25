@@ -2018,6 +2018,13 @@ _DECODE_STALL_TARGET_MS = 500.0
 _CONTENDED_PREFILL_CHUNK = 512
 _CONTENDED_CHUNK_FLOOR = 256  # below this, per-chunk overheads dominate
 _HELPER_FIRST_CHUNK_HALVINGS = 2
+# macOS kills Metal command buffers that run too long. A slow chunk halves the
+# next one; it doubles back only if that projects within the target.
+_PREFILL_CHUNK_TARGET_MS = 3000.0
+_PREFILL_CHUNK_SLOW_MS = 4000.0
+_PREFILL_TIME_CAP_FLOOR = 256
+# Pooled Metal buffers above this are returned to the OS at the next boundary.
+_POOL_DRAIN_BYTES = 4 * 1024**3
 # A helper chunk is only taken once it has arrived; the timeout guards a take
 # that finds the frame queue empty after all.
 _HELPER_TAKE_TIMEOUT_S = 120.0
@@ -2111,6 +2118,14 @@ def _takes_next_prefill_tokens(prefill_model: Any) -> bool:
         return "next_prefill_tokens" in inspect.signature(prefill_model).parameters
     except (TypeError, ValueError):
         return False
+
+
+def _next_prefill_time_cap(cap: int, tokens: int, model_ms: float) -> int:
+    if model_ms > _PREFILL_CHUNK_SLOW_MS:
+        return max(_PREFILL_TIME_CAP_FLOOR, tokens // 2)
+    if cap and model_ms * 2 * cap <= _PREFILL_CHUNK_TARGET_MS * tokens:
+        return cap * 2
+    return cap
 
 
 def _expected_chunk_len(step_size: int, remaining: int, kv_total: int, boundary_enabled: bool, block_size: int) -> int:
@@ -3266,22 +3281,22 @@ class Scheduler:
     def _periodic_clear_threshold_bytes(self) -> int:
         """Cache-bytes threshold above which the periodic clear runs.
 
-        Defaults to memory_limit/3 when a process memory limit is set,
+        Defaults to memory_limit/8 when a process memory limit is set,
         otherwise an absolute 2 GiB floor. Each periodic clear releases
         the entire MLX buffer pool in one batch; gating it on accumulated
         bytes avoids producing IOGPUFamily refcount bursts when the pool
         is already small.
 
-        The memory_limit/3 term is additionally capped at 16 GiB: on
-        large-memory machines (soft limit ~438 GB on a 512 GB Studio) an
-        uncapped threshold (~146 GB) meant the periodic clear effectively
-        never fired, letting the pool hoard buffer *handles* against the
-        Metal per-process resource count even while byte usage stayed
-        modest (#3226).
+        The memory_limit/8 term is additionally capped at 4 GiB: on
+        large-memory machines an uncapped threshold meant the periodic
+        clear effectively never fired, letting the pool hoard buffer
+        *handles* against the Metal per-process resource count even while
+        byte usage stayed modest (#3226).
         """
-        cap = 16 * 1024**3
         if self._memory_limit_bytes > 0:
-            return min(max(self._memory_limit_bytes // 3, 2 * 1024**3), cap)
+            return min(
+                max(self._memory_limit_bytes // 8, 2 * 1024**3), _POOL_DRAIN_BYTES
+            )
 
         return 2 * 1024**3
 
@@ -4969,7 +4984,10 @@ class Scheduler:
             Scheduler._reserve_prefill_capacity(self, prompt_cache, reserve_tokens, request)
             remaining = input_arr.shape[1]
             prefill_step_size = self._prefill_step_size_for_progress(
-                processed_tokens, remaining, kv_len=base_size + processed_tokens
+                processed_tokens,
+                remaining,
+                kv_len=base_size + processed_tokens,
+                time_cap=request.prefill_time_cap,
             )
             n_to_process = min(prefill_step_size, remaining)
 
@@ -5099,6 +5117,7 @@ class Scheduler:
                                 processed_tokens + n_to_process,
                                 rest,
                                 kv_len=base_size + processed_tokens + n_to_process,
+                                time_cap=request.prefill_time_cap,
                             ),
                             rest,
                             base_size + processed_tokens + n_to_process,
@@ -5126,7 +5145,10 @@ class Scheduler:
                     model_kwargs["next_prefill_tokens"] = (
                         _expected_chunk_len(
                             self._prefill_step_size_for_progress(
-                                after, rest, kv_len=base_size + after
+                                after,
+                                rest,
+                                kv_len=base_size + after,
+                                time_cap=request.prefill_time_cap,
                             ),
                             rest,
                             base_size + after,
@@ -5174,6 +5196,9 @@ class Scheduler:
                     if extra_kwargs:
                         extra_kwargs = _advance_vlm_extra(extra_kwargs, n_to_process)
             _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
+            request.prefill_time_cap = _next_prefill_time_cap(
+                request.prefill_time_cap, n_to_process, _trace_model_ms
+            )
             _, _post_total, _post_cpu = Scheduler._chunk_memory_sample()
             # Charge the chunk everything it grew above live arrays, including
             # the pool it filled, so the next chunk after a clear is priced.
@@ -7280,13 +7305,15 @@ class Scheduler:
         watermark; the pool legitimately retains reusable chunk transients
         there (set_cache_limit spans total memory). Crossing soft resumes
         today's per-chunk clearing, so guard behavior in the caution zone
-        is unchanged.
+        is unchanged. An oversized pool is flushed regardless.
         """
         if not self._decode_fairness:
             return True
         if not self._decode_contention():
             return True
         if self._memory_limit_bytes <= 0:
+            return True
+        if mx.get_cache_memory() >= _POOL_DRAIN_BYTES:
             return True
         return self._current_usage_bytes() >= self._memory_limit_bytes
 
@@ -7301,13 +7328,20 @@ class Scheduler:
         return 0
 
     def _prefill_step_size_for_progress(
-        self, processed_tokens: int, remaining_tokens: int, *, kv_len: int = 0
+        self,
+        processed_tokens: int,
+        remaining_tokens: int,
+        *,
+        kv_len: int = 0,
+        time_cap: int = 0,
     ) -> int:
         """Return the scheduler prefill chunk size for the current progress."""
         size = self._base_prefill_step_size(processed_tokens, remaining_tokens)
         qsa_cap = self._long_context_qsa_prefill_cap(kv_len)
         if qsa_cap and size > qsa_cap:
             size = qsa_cap
+        if time_cap and size > time_cap:
+            size = time_cap
         cap = self._contended_prefill_cap()
         if cap and size > cap:
             logger.debug(
@@ -7734,7 +7768,12 @@ class Scheduler:
         remaining = state.tokens_remaining.shape[1]
         processed = state.tokens_processed + n
         return _expected_chunk_len(
-            self._prefill_step_size_for_progress(processed, remaining),
+            self._prefill_step_size_for_progress(
+                processed,
+                remaining,
+                kv_len=state.base_size + processed,
+                time_cap=state.request.prefill_time_cap,
+            ),
             remaining,
             state.base_size + processed,
             state.boundary_enabled,
@@ -7789,7 +7828,10 @@ class Scheduler:
         started = time.perf_counter()
         remaining = state.tokens_remaining.shape[1]
         prefill_step_size = self._prefill_step_size_for_progress(
-            state.tokens_processed, remaining
+            state.tokens_processed,
+            remaining,
+            kv_len=state.base_size + state.tokens_processed,
+            time_cap=state.request.prefill_time_cap,
         )
         n = min(prefill_step_size, remaining)
         if limit is not None:
@@ -7928,6 +7970,12 @@ class Scheduler:
             else:
                 Scheduler._forward_packed_prefill(self, plans)
         _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
+        for plan in plans:
+            if not plan.helper:
+                request = plan.state.request
+                request.prefill_time_cap = _next_prefill_time_cap(
+                    request.prefill_time_cap, plan.tokens, _trace_model_ms
+                )
         _post_active, _post_total, _post_cpu = Scheduler._chunk_memory_sample()
         _throttle_pre = _pre_active + _pre_cpu
         _throttle_post = _post_total + max(_pre_cpu, _post_cpu)

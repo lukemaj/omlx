@@ -269,12 +269,13 @@ def test_chunked_reservation_includes_restored_prefix(snapshots_enabled):
         SimpleNamespace(
             cached_tokens=128,
             request_id="reservation",
+            prefill_time_cap=0,
             sampling_params=SimpleNamespace(max_tokens=128),
         ),
         [1] * 129,
         [cache, SimpleNamespace(offset=128)],
     )
-    ns._prefill_step_size_for_progress = lambda *a: 64
+    ns._prefill_step_size_for_progress = lambda *a, **k: 64
     ns._reserve_qsa_index_capacity = (
         lambda caches, tokens: Scheduler._reserve_qsa_index_capacity(ns, caches, tokens)
     )

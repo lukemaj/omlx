@@ -2590,6 +2590,36 @@ class TestEnginePoolAsync:
         assert pool._entries["model-a"].engine is None
 
     @pytest.mark.asyncio
+    async def test_wired_limit_follows_the_resident_large_models(
+        self, pool_with_mock_engines
+    ):
+        pool = pool_with_mock_engines
+        calls = []
+        pool._process_memory_enforcer = SimpleNamespace(
+            arm_wired_limit=lambda: calls.append("arm"),
+            release_wired_limit=lambda: calls.append("release"),
+            wake=lambda **kwargs: None,
+            _propagate_memory_limit=lambda: None,
+        )
+        pool._entries["bge"] = SimpleNamespace(
+            engine=object(), is_loading=False, engine_type="embedding"
+        )
+
+        def make_engine(*args, **kwargs):
+            return MagicMock(start=AsyncMock(), stop=AsyncMock())
+
+        with patch("omlx.engine_pool.BatchedEngine", side_effect=make_engine):
+            await pool._load_engine("model-a")
+            await pool._load_engine("model-b")
+            assert calls == ["arm", "arm"]
+            await pool._unload_engine("model-a")
+            assert calls[2:] == ["arm"]  # model-b is still resident
+            await pool._unload_engine("model-b")
+            assert calls[3:] == ["release"]
+            await pool._load_engine("model-a")
+            assert calls[4:] == ["arm"]
+
+    @pytest.mark.asyncio
     async def test_shutdown_unloads_all(self, pool_with_mock_engines):
         """Test that shutdown unloads all engines."""
         pool = pool_with_mock_engines
