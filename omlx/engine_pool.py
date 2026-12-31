@@ -148,6 +148,11 @@ def _touch_gpu() -> None:
 # with a resident model still lets the GPU reach its idle power state.
 _GPU_KEEP_WARM_IDLE_WINDOW_S = 300.0
 
+# Engines that stream tokens. Only these need keep-warm ticks.
+_STREAMING_ENGINE_TYPES = frozenset({"batched", "simple", "vlm"})
+# Small engines whose weights do not need wired memory.
+_UNWIRED_ENGINE_TYPES = frozenset({"embedding", "reranker"})
+
 # Claude Desktop tier alias slots. When ``ClaudeCodeSettings.desktop_enabled``
 # is set, oMLX exposes these slot IDs as derived (non-persisted) model IDs
 # that resolve at runtime to the models configured in the Claude Code tiers.
@@ -543,12 +548,15 @@ class EnginePool:
         )
 
     def _gpu_keep_warm_needed(self) -> bool:
-        """True when a model is resident, idle, and used within the idle window."""
+        """True when a streaming model is resident, idle, and recently used."""
         now = time.time()
         last_request = self._gpu_keep_warm_last_active
         loaded = False
         for entry in self._entries.values():
-            if entry.engine is None:
+            if (
+                entry.engine is None
+                or entry.engine_type not in _STREAMING_ENGINE_TYPES
+            ):
                 continue
             loaded = True
             if self._entry_has_active_requests(entry):
@@ -4000,6 +4008,20 @@ class EnginePool:
             )
             await loop.run_in_executor(get_mlx_executor(), sync_clear)
 
+    async def _sync_metal_wired_limit(self) -> None:
+        enforcer = self._process_memory_enforcer
+        if enforcer is None:
+            return
+        resident = any(
+            (entry.engine is not None or entry.is_loading)
+            and entry.engine_type not in _UNWIRED_ENGINE_TYPES
+            for entry in self._entries.values()
+        )
+        await asyncio.get_running_loop().run_in_executor(
+            get_mlx_executor(),
+            enforcer.arm_wired_limit if resident else enforcer.release_wired_limit,
+        )
+
     async def _stop_and_unload_engine(
         self, model_id: str, *, local_only: bool = False
     ) -> None:
@@ -4107,6 +4129,7 @@ class EnginePool:
                 f"Unloaded {kind} model: {model_id}, released its process "
                 f"({format_size(resident_size)} planned)"
             )
+            await self._sync_metal_wired_limit()
             self._wake_process_memory_enforcer()
             return
 
@@ -4246,6 +4269,7 @@ class EnginePool:
                     f"active_memory={format_size(active_after)}"
                 )
 
+        await self._sync_metal_wired_limit()
         self._wake_process_memory_enforcer()
 
     def _finish_failed_load_reclaim_task(self, task: asyncio.Task[None]) -> None:
@@ -4283,6 +4307,7 @@ class EnginePool:
                     get_mlx_executor(),
                     lambda: (mx.synchronize(), mx.clear_cache()),
                 )
+                await self._sync_metal_wired_limit()
                 current = max(mx.get_active_memory(), get_phys_footprint())
                 if current <= target:
                     logger.info(
@@ -4377,6 +4402,7 @@ class EnginePool:
         resident_size = self._entry_resident_size(entry)
         pre_load_memory = max(mx.get_active_memory(), get_phys_footprint())
         try:
+            await self._sync_metal_wired_limit()
             effective_type = entry.engine_type
             if force_lm and effective_type == "vlm":
                 effective_type = "batched"

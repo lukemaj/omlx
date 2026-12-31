@@ -1396,7 +1396,7 @@ def test_prefill_reserve_releases_a_pool_that_blocks_it():
 )
 def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
     events = []
-    request = SimpleNamespace(request_id="req-prefill")
+    request = SimpleNamespace(request_id="req-prefill", prefill_time_cap=0)
     state = _PrefillState(
         request=request,
         cache=[SimpleNamespace(state=None, _omlx_last_prefill_gathered=True)],
@@ -1433,6 +1433,8 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
     for _name in (
         "_prefill_step_size_for_progress",
         "_base_prefill_step_size",
+        "_long_context_qsa_prefill_cap",
+        "_qwen4_prefill_accounting_enabled",
         "_contended_prefill_cap",
         "_decode_contention",
         "_others_decoding",

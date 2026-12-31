@@ -257,10 +257,8 @@ def _wired_limit_suggestion_bytes(desired_bytes: int) -> int:
     return suggestion // mib * mib
 
 
-def _apply_metal_wired_limit(
-    desired_bytes: int, wired_bytes: int = 0
-) -> tuple[int, int | None]:
-    """Try to raise Metal wired limit for this process to `desired_bytes`.
+def _apply_metal_wired_limit(desired_bytes: int) -> tuple[int, int | None]:
+    """Try to set Metal wired limit for this process to `desired_bytes`.
 
     Returns (applied_bytes, previous_bytes). `applied_bytes` is what we
     actually told MLX (clamped to the kernel iogpu.wired_limit_mb if it
@@ -327,10 +325,9 @@ def _apply_metal_wired_limit(
                 (_total - _reserve) // (1024**2),
             )
 
-    wired = max(desired_bytes, wired_bytes)
     effective_cap = sysctl_cap
-    capped = effective_cap > 0 and effective_cap < wired
-    applied = effective_cap if capped else wired
+    capped = effective_cap > 0 and effective_cap < desired_bytes
+    applied = effective_cap if capped else desired_bytes
     try:
         previous = mx.set_wired_limit(applied)
         if capped and effective_cap < suggestion:
@@ -495,6 +492,8 @@ class ProcessMemoryEnforcer:
         # or the call failed). Used by the admin dashboard to surface a
         # warning when the kernel iogpu.wired_limit_mb is below this.
         self._metal_wired_limit_request: int = 0
+        # What MLX accepted (0 if it kept its default), or None while released.
+        self._metal_wired_limit_applied: int | None = None
         # Cached Metal cap. The poll loop re-reads it at most every
         # _METAL_CAP_RESAMPLE_INTERVAL_S.
         self._effective_metal_cap_bytes: int | None = None
@@ -565,11 +564,7 @@ class ProcessMemoryEnforcer:
         if self._running:
             if self._prefill_memory_guard:
                 self._refresh_effective_metal_cap_bytes()
-                # The kernel-cap banner compares against this; the MLX wired
-                # limit itself is re-armed on the next start.
-                self._metal_wired_limit_request = _wired_limit_suggestion_bytes(
-                    self._get_wired_limit_target()
-                )
+                self._retarget_wired_limit()
             self._propagate_memory_limit()
         logger.info(f"Memory guard tier changed: {old} -> {new_tier}")
 
@@ -587,9 +582,7 @@ class ProcessMemoryEnforcer:
         if self._running:
             if self._prefill_memory_guard:
                 self._refresh_effective_metal_cap_bytes()
-                self._metal_wired_limit_request = _wired_limit_suggestion_bytes(
-                    self._get_wired_limit_target()
-                )
+                self._retarget_wired_limit()
             self._propagate_memory_limit()
         logger.info(
             "Memory guard custom ceiling changed: %s -> %s",
@@ -605,7 +598,7 @@ class ProcessMemoryEnforcer:
     def start(self) -> None:
         """Start the background enforcement loop.
 
-        Also mirrors the static ceiling into MLX's wired-memory limit when
+        Also mirrors the memory ceiling into MLX's wired-memory limit when
         the user explicitly raised iogpu.wired_limit_mb. When the kernel
         sysctl is unset, the scheduler still clamps against Apple's default
         Metal cap, but oMLX leaves MLX allocator state untouched.
@@ -620,27 +613,7 @@ class ProcessMemoryEnforcer:
         ceiling = self._get_hard_limit_bytes()
 
         if self._prefill_memory_guard:
-            target = self._get_wired_limit_target()
-            applied, previous = _apply_metal_wired_limit(
-                target, wired_bytes=self._get_static_ceiling()
-            )
-            # Store the *recommended* limit (static ceiling clamped below
-            # physical RAM, see _wired_limit_suggestion_bytes) rather than
-            # the post-clamp applied value. The admin UI compares this
-            # against the live iogpu.wired_limit_mb so a kernel cap below
-            # the recommendation triggers the red sysctl-command banner;
-            # clamping keeps the banner from telling users to wire nearly
-            # all of physical RAM (#2184).
-            self._metal_wired_limit_request = _wired_limit_suggestion_bytes(target)
-            if applied > 0:
-                logger.info(
-                    "Metal wired limit raised: %s -> %s "
-                    "(target=%s, iogpu sysctl cap=%s)",
-                    _format_gb(previous or 0),
-                    _format_gb(applied),
-                    _format_gb(target),
-                    _format_gb(get_iogpu_wired_limit_bytes()),
-                )
+            self._apply_wired_limit()
 
         self._task = asyncio.create_task(self._enforcement_loop())
         logger.info(
@@ -649,6 +622,52 @@ class ProcessMemoryEnforcer:
             f"ceiling={_format_gb(ceiling)}, "
             f"interval={self._active_poll_interval}s)"
         )
+
+    def _apply_wired_limit(self) -> None:
+        target = self._get_wired_limit_target()
+        applied, previous = _apply_metal_wired_limit(target)
+        self._metal_wired_limit_applied = applied
+        # Store the *recommended* limit (memory ceiling clamped below
+        # physical RAM, see _wired_limit_suggestion_bytes) rather than
+        # the post-clamp applied value. The admin UI compares this
+        # against the live iogpu.wired_limit_mb so a kernel cap below
+        # the recommendation triggers the red sysctl-command banner;
+        # clamping keeps the banner from telling users to wire nearly
+        # all of physical RAM (#2184).
+        self._metal_wired_limit_request = _wired_limit_suggestion_bytes(target)
+        if applied > 0:
+            logger.info(
+                "Metal wired limit set: %s -> %s (target=%s, iogpu sysctl cap=%s)",
+                _format_gb(previous or 0),
+                _format_gb(applied),
+                _format_gb(target),
+                _format_gb(get_iogpu_wired_limit_bytes()),
+            )
+
+    def _retarget_wired_limit(self) -> None:
+        if self._metal_wired_limit_applied is None:
+            self._metal_wired_limit_request = _wired_limit_suggestion_bytes(
+                self._get_wired_limit_target()
+            )
+        else:
+            self._apply_wired_limit()
+
+    def arm_wired_limit(self) -> None:
+        """Set the MLX wired limit again after ``release_wired_limit``."""
+        if (
+            self._running
+            and self._prefill_memory_guard
+            and self._metal_wired_limit_applied is None
+        ):
+            self._apply_wired_limit()
+
+    def release_wired_limit(self) -> None:
+        """Unwire MLX memory while no generation model is resident."""
+        applied = self._metal_wired_limit_applied
+        self._metal_wired_limit_applied = None
+        if applied:
+            mx.set_wired_limit(0)
+            logger.info("Metal wired limit released: %s -> 0", _format_gb(applied))
 
     def wake(self, *, active: bool = False) -> None:
         """Wake the polling loop before its current sleep timeout expires.

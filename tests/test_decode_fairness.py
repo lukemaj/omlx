@@ -279,6 +279,18 @@ class TestConditionalChunkClear:
         s._current_usage_bytes = lambda: 50
         assert not s._should_clear_after_chunk()
 
+    @pytest.mark.parametrize("pooled_gib, clears", [(3.9, False), (4, True)])
+    def test_clears_an_oversized_pool_below_soft(self, pooled_gib, clears):
+        s = _make_scheduler()
+        s.running = {"r1": MagicMock()}
+        s._memory_limit_bytes = 100
+        s._current_usage_bytes = lambda: 50
+        with patch(
+            "omlx.scheduler.mx.get_cache_memory",
+            return_value=int(pooled_gib * 1024**3),
+        ):
+            assert s._should_clear_after_chunk() is clears
+
     def test_clears_at_soft_watermark(self):
         s = _make_scheduler()
         s.running = {"r1": MagicMock()}
